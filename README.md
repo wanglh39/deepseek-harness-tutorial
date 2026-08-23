@@ -1,5 +1,7 @@
 # DeepSeek Harness 教学项目（mini-dsh）
 
+> 📖 **[在线教学书](https://wanglh39.github.io/deepseek-harness-tutorial/)** — 可浏览全部 14 章文档
+
 通过**渐进式文档 + 可运行代码**，学习 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的设计理念。
 
 > 本项目不追求 1:1 复刻 dsh，而是提炼其核心设计思想，用最小的可运行代码让你"边造边学"。

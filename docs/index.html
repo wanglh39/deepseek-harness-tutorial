@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DeepSeek Harness 教程 · mini-dsh</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github-dark.min.css">
+<style>
+  :root {
+    --bg: #0d1117;
+    --sidebar-bg: #161b22;
+    --card-bg: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-hover: #79c0ff;
+    --code-bg: #1f2428;
+    --shadow: 0 8px 24px rgba(0,0,0,.4);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+  }
+  /* Header */
+  header {
+    position: sticky; top: 0; z-index: 100;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 24px;
+    background: var(--sidebar-bg);
+    border-bottom: 1px solid var(--border);
+  }
+  header h1 { font-size: 18px; font-weight: 600; }
+  header h1 a { color: var(--text); text-decoration: none; }
+  header h1 .sep { color: var(--text-muted); margin: 0 8px; font-weight: 400; }
+  header h1 .sub { color: var(--accent); font-weight: 400; }
+  header .links { display: flex; gap: 16px; align-items: center; }
+  header a { color: var(--accent); text-decoration: none; font-size: 14px; }
+  header a:hover { color: var(--accent-hover); }
+  .menu-btn { display: none; background: none; border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+  /* Layout */
+  .layout { display: flex; min-height: calc(100vh - 57px); }
+  /* Sidebar */
+  aside {
+    width: 300px; flex-shrink: 0;
+    background: var(--sidebar-bg);
+    border-right: 1px solid var(--border);
+    padding: 20px 0; overflow-y: auto;
+    position: sticky; top: 57px; max-height: calc(100vh - 57px);
+  }
+  aside .group-title { padding: 8px 24px; font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .08em; margin-top: 12px; }
+  aside .group-title:first-child { margin-top: 0; }
+  aside a {
+    display: block; padding: 8px 24px; color: var(--text-muted);
+    text-decoration: none; font-size: 14px; border-left: 3px solid transparent; transition: all .15s;
+  }
+  aside a:hover { color: var(--text); background: rgba(255,255,255,.03); }
+  aside a.active { color: var(--accent); border-left-color: var(--accent); background: rgba(88,166,255,.08); }
+  aside a .num { display: inline-block; width: 28px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  aside a.active .num { color: var(--accent); }
+  /* Content */
+  main { flex: 1; min-width: 0; padding: 40px 48px; }
+  .content { max-width: 880px; margin: 0 auto; }
+  .content h1, .content h2, .content h3, .content h4 { margin-top: 1.8em; margin-bottom: .6em; line-height: 1.3; }
+  .content h1 { font-size: 28px; border-bottom: 1px solid var(--border); padding-bottom: .3em; }
+  .content h2 { font-size: 22px; border-bottom: 1px solid var(--border); padding-bottom: .3em; }
+  .content h3 { font-size: 18px; }
+  .content h4 { font-size: 16px; color: var(--text-muted); }
+  .content p { margin: .8em 0; }
+  .content a { color: var(--accent); text-decoration: none; }
+  .content a:hover { text-decoration: underline; }
+  .content ul, .content ol { margin: .8em 0; padding-left: 2em; }
+  .content li { margin: .3em 0; }
+  .content blockquote { margin: 1em 0; padding: .5em 1em; border-left: 4px solid var(--accent); background: rgba(88,166,255,.06); color: var(--text-muted); border-radius: 0 6px 6px 0; }
+  .content blockquote p { margin: .3em 0; }
+  .content code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: .88em; background: var(--code-bg); padding: 2px 6px; border-radius: 4px; }
+  .content pre { background: var(--code-bg); padding: 16px; border-radius: 8px; overflow-x: auto; margin: 1em 0; border: 1px solid var(--border); }
+  .content pre code { background: none; padding: 0; font-size: 13px; line-height: 1.5; }
+  .content table { border-collapse: collapse; width: 100%; margin: 1em 0; display: block; overflow-x: auto; }
+  .content th, .content td { border: 1px solid var(--border); padding: 8px 12px; text-align: left; }
+  .content th { background: var(--sidebar-bg); font-weight: 600; }
+  .content tr:nth-child(even) { background: rgba(255,255,255,.02); }
+  .content img { max-width: 100%; border-radius: 8px; }
+  .content hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  /* Welcome */
+  .welcome { text-align: center; padding: 40px 0; }
+  .welcome h2 { font-size: 32px; border: none; margin-bottom: 12px; }
+  .welcome p.lead { font-size: 18px; color: var(--text-muted); max-width: 600px; margin: 0 auto 32px; }
+  .welcome .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px; margin-top: 32px; text-align: left; }
+  .welcome .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 18px; transition: all .2s; cursor: pointer; text-decoration: none; color: var(--text); display: block; }
+  .welcome .card:hover { border-color: var(--accent); transform: translateY(-2px); box-shadow: var(--shadow); }
+  .welcome .card .card-num { font-size: 12px; color: var(--accent); font-weight: 600; }
+  .welcome .card .card-title { font-size: 16px; font-weight: 600; margin: 4px 0; }
+  .welcome .card .card-desc { font-size: 13px; color: var(--text-muted); }
+  /* Loading */
+  .loading { text-align: center; padding: 60px; color: var(--text-muted); }
+  .loading .spinner { display: inline-block; width: 28px; height: 28px; border: 3px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  /* Footer note */
+  .footer-note { margin-top: 48px; padding: 16px; background: rgba(88,166,255,.05); border: 1px solid var(--border); border-radius: 8px; font-size: 13px; color: var(--text-muted); }
+  .footer-note a { color: var(--accent); }
+  /* Mobile */
+  @media (max-width: 768px) {
+    .menu-btn { display: inline-block; }
+    aside { position: fixed; left: -300px; top: 57px; bottom: 0; max-height: none; transition: left .25s; z-index: 99; }
+    aside.open { left: 0; }
+    main { padding: 24px 16px; }
+    .overlay { display: none; position: fixed; inset: 57px 0 0 0; background: rgba(0,0,0,.5); z-index: 98; }
+    .overlay.show { display: block; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div style="display:flex;align-items:center;gap:12px;">
+    <button class="menu-btn" onclick="toggleSidebar()">菜单</button>
+    <h1><a href="#">mini-dsh</a><span class="sep">·</span><span class="sub">DeepSeek Harness 教程</span></h1>
+  </div>
+  <div class="links">
+    <a href="https://github.com/wanglh39/deepseek-harness-tutorial" target="_blank">GitHub 仓库</a>
+    <a href="https://github.com/deepseek-ai/deepseek-harness" target="_blank">原版 dsh</a>
+  </div>
+</header>
+<div class="overlay" onclick="toggleSidebar()"></div>
+<div class="layout">
+  <aside id="sidebar"></aside>
+  <main>
+    <div class="content" id="content"></div>
+  </main>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/highlight.js@11/highlight.min.js"></script>
+<script>
+const REPO = "https://github.com/wanglh39/deepseek-harness-tutorial";
+const chapters = [
+  { group: "前置", items: [
+    { dir: "00-ts-primer", num: "00", title: "TypeScript 速通", desc: "事件总线 + 插件注册 demo，串讲 TS 核心" },
+  ]},
+  { group: "Part 1 · 核心架构（10 章）", items: [
+    { dir: "01-everything-is-plugin", num: "01", title: "万物皆插件", desc: "Plugin + PluginHost + 插件树 + 子树回滚" },
+    { dir: "02-reversible-effect", num: "02", title: "可逆 effect", desc: "onDispose/effect/effectAsync + 事务性 mount" },
+    { dir: "03-typed-events", num: "03", title: "类型化事件", desc: "SerialBus + WaterfallBus 洋葱模型" },
+    { dir: "04-session-log", num: "04", title: "Session Log", desc: "append-only 真相源 + deriveMessages + fork" },
+    { dir: "05-capability-seam", num: "05", title: "Capability Seam", desc: "Seam 三角色 + provideSeam/useSeam" },
+    { dir: "06-agent-loop", num: "06", title: "Agent Loop", desc: "Turn/Step 对话流 + LLM seam + ToolRegistry" },
+    { dir: "07-tool-pipeline", num: "07", title: "工具管道", desc: "JSON Schema 验证 + 权限控制 + executeCall" },
+    { dir: "08-llm-adapter", num: "08", title: "LLM 适配器", desc: "DeepSeek API + SSE 流式 + 重试" },
+    { dir: "09-profile-bundle", num: "09", title: "Profile/Bundle", desc: "分层配置叠加 + bootBundle + 拓扑排序" },
+    { dir: "10-integration", num: "10", title: "整合", desc: "createMiniDsh 工厂 + 内置工具 + CLI" },
+  ]},
+  { group: "Part 2 · 加分章节（3 章）", items: [
+    { dir: "11-python-sdk", num: "11", title: "Python SDK", desc: "HTTP server 插件 + Python SDK（零依赖）" },
+    { dir: "12-mcp-server", num: "12", title: "MCP Server", desc: "JSON-RPC over stdio + handleMcpRequest" },
+    { dir: "13-web-ui", num: "13", title: "Web UI", desc: "单 HTML 文件聊天界面（原生 JS）" },
+  ]},
+];
+
+const sidebar = document.getElementById('sidebar');
+const content = document.getElementById('content');
+let currentDir = '';
+
+// Build sidebar
+chapters.forEach(g => {
+  const t = document.createElement('div');
+  t.className = 'group-title';
+  t.textContent = g.group;
+  sidebar.appendChild(t);
+  g.items.forEach(ch => {
+    const a = document.createElement('a');
+    a.href = '#' + ch.dir;
+    a.innerHTML = '<span class="num">' + ch.num + '</span>' + ch.title;
+    a.onclick = (e) => { e.preventDefault(); loadChapter(ch); if (window.innerWidth <= 768) toggleSidebar(false); };
+    a.dataset.dir = ch.dir;
+    sidebar.appendChild(a);
+  });
+});
+
+function setActive(dir) {
+  sidebar.querySelectorAll('a').forEach(a => a.classList.toggle('active', a.dataset.dir === dir));
+}
+
+function resolveRelative(base, rel) {
+  const parts = (base + '/' + rel).split('/');
+  const stack = [];
+  for (const p of parts) {
+    if (p === '..') stack.pop();
+    else if (p === '.' || p === '') continue;
+    else stack.push(p);
+  }
+  return stack.join('/');
+}
+
+function rewriteLinks() {
+  content.querySelectorAll('a').forEach(a => {
+    const href = a.getAttribute('href');
+    if (!href) return;
+    if (href.startsWith('http') || href.startsWith('#') || href.startsWith('mailto:')) return;
+    // 相对路径 → GitHub 仓库链接
+    const resolved = resolveRelative(currentDir, href);
+    a.setAttribute('href', REPO + '/blob/master/' + resolved);
+    a.setAttribute('target', '_blank');
+    a.setAttribute('rel', 'noopener');
+  });
+}
+
+function renderMarkdown(md) {
+  content.innerHTML = marked.parse(md);
+  // 代码高亮
+  content.querySelectorAll('pre code').forEach(b => { try { hljs.highlightElement(b); } catch(e){} });
+  rewriteLinks();
+  // 加底部提示
+  const note = document.createElement('div');
+  note.className = 'footer-note';
+  note.innerHTML = '📄 本章节文档对应代码请到 <a href="' + REPO + '" target="_blank">GitHub 仓库</a> 查看。';
+  content.appendChild(note);
+  // 滚到顶
+  window.scrollTo(0, 0);
+}
+
+async function loadChapter(ch) {
+  setActive(ch.dir);
+  currentDir = ch.dir;
+  content.innerHTML = '<div class="loading"><span class="spinner"></span><p style="margin-top:16px;">加载中…</p></div>';
+  try {
+    const res = await fetch(ch.dir + '/README.md');
+    if (!res.ok) throw new Error(res.status);
+    const md = await res.text();
+    renderMarkdown(md);
+    history.replaceState(null, '', '#' + ch.dir);
+  } catch (e) {
+    content.innerHTML = '<p>加载失败：' + e.message + '</p><p>请直接到 <a href="' + REPO + '/blob/master/' + ch.dir + '/README.md" target="_blank">GitHub</a> 查看。</p>';
+  }
+}
+
+function renderWelcome() {
+  const all = chapters.flatMap(g => g.items);
+  let cards = '';
+  chapters.forEach(g => {
+    g.items.forEach(ch => {
+      cards += '<a class="card" href="#' + ch.dir + '" data-dir="' + ch.dir + '">' +
+        '<div class="card-num">第 ' + ch.num + ' 章</div>' +
+        '<div class="card-title">' + ch.title + '</div>' +
+        '<div class="card-desc">' + ch.desc + '</div></a>';
+    });
+  });
+  content.innerHTML =
+    '<div class="welcome">' +
+    '<h2>DeepSeek Harness 教学项目</h2>' +
+    '<p class="lead">通过<strong style="color:var(--text)">渐进式文档 + 可运行代码</strong>，学习 DeepSeek Harness（dsh）的设计理念。边造边学，从零搭建一个 mini agent 框架。</p>' +
+    '<p style="color:var(--text-muted);font-size:14px;">共 14 章 · 184 个测试 · 零运行时依赖 · TypeScript + Python</p>' +
+    '<div class="cards">' + cards + '</div>' +
+    '</div>';
+  content.querySelectorAll('.card').forEach(c => {
+    c.onclick = (e) => { e.preventDefault(); const ch = all.find(x => x.dir === c.dataset.dir); loadChapter(ch); };
+  });
+}
+
+function toggleSidebar(force) {
+  const open = force !== undefined ? force : !sidebar.classList.contains('open');
+  sidebar.classList.toggle('open', open);
+  document.querySelector('.overlay').classList.toggle('show', open);
+}
+
+// Init
+marked.setOptions({ gfm: true, breaks: false });
+const hash = location.hash.slice(1);
+const match = chapters.flatMap(g => g.items).find(ch => ch.dir === hash);
+if (match) loadChapter(match); else renderWelcome();
+</script>
+</body>
+</html>
