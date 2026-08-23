@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>mini-dsh — 聊天界面</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a2e; color: #e0e0e0; height: 100vh; display: flex; flex-direction: column; }
+    header { background: #16213e; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #0f3460; }
+    header h1 { font-size: 18px; color: #e94560; }
+    header .status { font-size: 12px; color: #888; }
+    header .status.ok { color: #4ecca3; }
+    #chat { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+    .msg { max-width: 80%; padding: 10px 14px; border-radius: 12px; line-height: 1.6; word-break: break-word; }
+    .msg.user { align-self: flex-end; background: #0f3460; color: #fff; }
+    .msg.assistant { align-self: flex-start; background: #16213e; border: 1px solid #0f3460; }
+    .msg.tool { align-self: flex-start; background: #1a1a2e; border: 1px dashed #4ecca3; font-size: 13px; color: #4ecca3; }
+    .msg.tool .tool-name { font-weight: bold; color: #e94560; }
+    .msg.error { align-self: center; background: #3d0000; color: #ff6b6b; font-size: 13px; }
+    .msg .label { font-size: 11px; color: #888; margin-bottom: 4px; }
+    .msg .event { font-size: 12px; color: #666; margin-top: 6px; padding-top: 6px; border-top: 1px solid #333; }
+    .msg .event span { color: #e94560; }
+    #input-area { background: #16213e; padding: 12px 20px; display: flex; gap: 10px; border-top: 1px solid #0f3460; }
+    #msg-input { flex: 1; background: #1a1a2e; border: 1px solid #0f3460; color: #e0e0e0; padding: 10px 14px; border-radius: 8px; font-size: 14px; outline: none; }
+    #msg-input:focus { border-color: #e94560; }
+    #send-btn { background: #e94560; color: #fff; border: none; padding: 10px 20px; border-radius: 8px; cursor: pointer; font-size: 14px; }
+    #send-btn:hover { background: #c81e45; }
+    #send-btn:disabled { background: #555; cursor: not-allowed; }
+    #tools-panel { position: fixed; top: 50px; right: 20px; background: #16213e; border: 1px solid #0f3460; border-radius: 8px; padding: 12px; max-width: 250px; font-size: 12px; display: none; }
+    #tools-panel h3 { color: #e94560; margin-bottom: 8px; }
+    #tools-panel .tool-item { padding: 4px 0; color: #4ecca3; }
+    #tools-panel .tool-item .desc { color: #888; }
+    #tools-btn { background: transparent; color: #4ecca3; border: 1px solid #4ecca3; padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>mini-dsh</h1>
+    <div>
+      <span class="status" id="status">未连接</span>
+      <button id="tools-btn" onclick="toggleTools()">工具</button>
+    </div>
+  </header>
+
+  <div id="chat"></div>
+
+  <div id="input-area">
+    <input id="msg-input" type="text" placeholder="输入消息..." onkeydown="if(event.key==='Enter')send()">
+    <button id="send-btn" onclick="send()">发送</button>
+  </div>
+
+  <div id="tools-panel">
+    <h3>已注册工具</h3>
+    <div id="tools-list"></div>
+  </div>
+
+  <script>
+    const API = window.location.origin.includes('file') ? 'http://localhost:3000' : ''
+    const chat = document.getElementById('chat')
+    const input = document.getElementById('msg-input')
+    const sendBtn = document.getElementById('send-btn')
+    const statusEl = document.getElementById('status')
+
+    // 健康检查
+    async function checkHealth() {
+      try {
+        const resp = await fetch(`${API}/health`)
+        const data = await resp.json()
+        if (data.ok) {
+          statusEl.textContent = '已连接'
+          statusEl.classList.add('ok')
+        }
+      } catch {
+        statusEl.textContent = '未连接（启动 mini-dsh HTTP server）'
+      }
+    }
+    checkHealth()
+
+    // 添加消息
+    function addMsg(role, text, extra = '') {
+      const div = document.createElement('div')
+      div.className = `msg ${role}`
+      const labels = { user: '你', assistant: '助手', tool: '工具', error: '错误' }
+      div.innerHTML = `<div class="label">${labels[role] || role}</div>${text}${extra}`
+      chat.appendChild(div)
+      chat.scrollTop = chat.scrollHeight
+      return div
+    }
+
+    // 发送消息
+    async function send() {
+      const message = input.value.trim()
+      if (!message) return
+      input.value = ''
+      sendBtn.disabled = true
+
+      addMsg('user', escapeHtml(message))
+
+      try {
+        const resp = await fetch(`${API}/chat/log`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message }),
+        })
+        const data = await resp.json()
+
+        if (data.error) {
+          addMsg('error', escapeHtml(data.error))
+          return
+        }
+
+        // 显示助手回复
+        const eventSummary = formatEvents(data.events || [])
+        addMsg('assistant', escapeHtml(data.reply), eventSummary)
+      } catch (err) {
+        addMsg('error', `请求失败: ${err.message}`)
+      } finally {
+        sendBtn.disabled = false
+        input.focus()
+      }
+    }
+
+    // 格式化事件流
+    function formatEvents(events) {
+      if (!events.length) return ''
+      const lines = events.map(e => `<span>[${e.id}]</span> ${e.type}`).join('<br>')
+      return `<div class="event">${lines}</div>`
+    }
+
+    // 工具面板
+    let toolsVisible = false
+    async function toggleTools() {
+      toolsVisible = !toolsVisible
+      const panel = document.getElementById('tools-panel')
+      panel.style.display = toolsVisible ? 'block' : 'none'
+      if (toolsVisible) {
+        try {
+          const resp = await fetch(`${API}/tools`)
+          const data = await resp.json()
+          const list = document.getElementById('tools-list')
+          list.innerHTML = data.tools.map(t =>
+            `<div class="tool-item">${t.name}<br><span class="desc">${t.description}</span></div>`
+          ).join('')
+        } catch {
+          document.getElementById('tools-list').innerHTML = '<span class="desc">无法获取工具列表</span>'
+        }
+      }
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    }
+
+    input.focus()
+  </script>
+</body>
+</html>
