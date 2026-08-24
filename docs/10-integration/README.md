@@ -27,7 +27,25 @@ const reply = await loop.turn('hi')
 
 对初学者太复杂——要了解插件、seam、boot 顺序。**大多数用户只想跑一个 agent**，不想管这些。
 
-### 1.2 门面模式
+### 1.2 心智模型：餐厅的"套餐"
+
+把 `createMiniDsh()` 想象成餐厅的"套餐"：
+
+```
+单点（前 9 章）：
+  你要分别点：session（米饭）+ tools（小菜）+ llm（主菜）+ agent-loop（汤）
+  还要注意上菜顺序（boot 顺序）
+
+套餐（第 10 章）：
+  createMiniDsh()  ← 一句"来份套餐"
+  → 厨房自动配好所有菜，按正确顺序上
+  → 你只管吃（dsh.turn()）
+```
+
+想吃单点？`dsh.host` / `dsh.loop` / `bootBundle` 给你全套厨房控制权。
+只想吃饭？`dsh.turn('你好')` 就够了。
+
+### 1.3 门面模式
 
 `createMiniDsh()` 是**门面（Facade）**——把 9 章的复杂度封装在一行调用里：
 
@@ -38,17 +56,19 @@ const reply = await dsh.turn('1+1=?')
 
 **一行启动，开箱即用。** 想深度定制再下沉到 `dsh.host` / `dsh.loop` / `bootBundle`。
 
-### 1.3 心智模型：渐进式 API
+### 1.4 渐进式 API
 
 ```
-createMiniDsh(options)     ← 90% 用户：一行启动
+createMiniDsh(options)              ← 90% 用户：一行启动
     ↓ 需要更多控制
 bootBundle(host, profiles, bundle)  ← 10% 用户：自定义 profile
     ↓ 需要完全控制
-host.boot(plugins)         ← 1% 用户：手动 boot
+host.boot(plugins)                  ← 1% 用户：手动 boot
+    ↓ 需要完全控制
+host.mount(plugin)                  ← 0.1% 用户：逐个挂载
 ```
 
-每层暴露更多控制权，但上层封装了下层的复杂度。
+每层暴露更多控制权，但上层封装了下层的复杂度。这和 dsh 的设计一致——`createApp()` → `bootBundle()` → `host.boot()` → `host.mount()`。
 
 ---
 
@@ -74,37 +94,149 @@ console.log(reply2)  // "hello"
 
 ## 3. createMiniDsh 做了什么
 
+### 3.1 执行流程
+
 ```
 createMiniDsh(options)
   │
-  ├─ 决定 LLM provider
+  ├─ 1. 决定 LLM provider
   │   ├─ options.llm（自定义）> options.apiKey（DeepSeek）> mock
+  │   │
+  │   └─ 优先级示例：
+  │       options.llm = createMockLlm(...)  → 用 mock
+  │       options.llm = undefined, apiKey = 'sk-...'  → 用 DeepSeek
+  │       options.llm = undefined, apiKey = undefined  → 用默认 mock
   │
-  ├─ 定义 profiles
+  ├─ 2. 定义 profiles
   │   └─ base: session + tools + builtin tools + memory-fs tools + agent-loop + llm
   │
-  ├─ bootBundle(host, profiles, bundle)
+  ├─ 3. bootBundle(host, profiles, bundle)
   │   └─ resolveConfig → provide ConfigKey
   │   └─ resolvePlugins → topoSort → mount all
   │
-  └─ 返回 MiniDsh 对象
+  └─ 4. 返回 MiniDsh 对象
       ├─ turn(message) → loop.turn(message)
       ├─ host / loop / log / registry / config（底层访问）
 ```
 
-### 内置工具
+### 3.2 逐行讲解
 
-| 工具 | 说明 | 参数 schema |
-|---|---|---|
-| `calc` | 安全算术计算器（只允许数字和 + - * / ( ) .） | `{ expr: string }` |
-| `echo` | 回声（测试用） | `{ msg: string }` |
-| `readFile` | 读内存 FS 文件 | `{ path: string }` |
-| `writeFile` | 写内存 FS 文件 | `{ path, content }` |
-| `listDir` | 列内存 FS 目录 | `{ prefix: string }` |
+```ts
+export async function createMiniDsh(options: MiniDshOptions = {}): Promise<MiniDsh> {
+  const {
+    apiKey,
+    model = 'deepseek-chat',
+    maxSteps = 20,
+    stream = false,
+    llm: customLlm,
+    extraPlugins = [],
+    config: extraConfig = {},
+  } = options
+```
+
+- 解构 + 默认值——`model = 'deepseek-chat'` 表示没传就用默认
+- `llm: customLlm`——重命名，避免和下面的 `llm` 变量冲突
+
+```ts
+  // 决定 LLM provider
+  let llm: Llm
+  if (customLlm !== undefined) {
+    llm = customLlm                                    // 优先：自定义 LLM
+  } else if (apiKey !== undefined) {
+    llm = createDeepSeekLlm({ apiKey, model, stream })  // 其次：用 apiKey 创建 DeepSeek
+  } else {
+    llm = createMockLlm([{ content: '(mock LLM: no apiKey provided)' }])  // 兜底：mock
+  }
+```
+
+三级优先级——让用户灵活选择 LLM 后端，同时保证不传任何东西也能跑（mock 兜底）。
+
+```ts
+  // 定义 profiles
+  const profiles = {
+    base: defineProfile(
+      'base',
+      [
+        createSessionPlugin(),          // Ch 04: session log
+        createToolRegistryPlugin(),     // Ch 07: 工具管道
+        createBuiltinToolsPlugin(),     // calc + echo
+        createMemoryFsToolsPlugin(),    // readFile + writeFile + listDir
+        createAgentLoopPlugin(maxSteps), // Ch 06: agent loop
+        createLlmPlugin(llm),           // Ch 05+08: LLM seam + provider
+        ...extraPlugins,                // 用户额外插件
+      ],
+      { 'agent.maxSteps': maxSteps, 'llm.model': model, ...extraConfig },
+    ),
+  }
+
+  const bundle = defineBundle('default', ['base'], extraConfig)
+```
+
+- 所有 1-9 章的核心插件都在这里组装
+- `...extraPlugins`——用户传入的额外插件（如自定义工具）
+- 顺序看起来 agent-loop 在 llm 前面，但 `host.boot` 会拓扑排序（Ch 09），所以没问题
+
+```ts
+  // boot
+  const host = new PluginHost()
+  await bootBundle(host, profiles, bundle)
+
+  // 组装 MiniDsh 对象
+  const loop = host.ctx.consume(AgentLoopKey)
+  const log = host.ctx.consume(SessionLogKey)
+  const registry = host.ctx.consume(ToolRegistryKey)
+  const config = host.ctx.consume(ConfigKey)
+
+  return {
+    host, loop, log, registry, config,
+    turn: (message: string) => loop.turn(message),  // 快捷方式
+  }
+}
+```
+
+- `consume(Key)`——从 context 取出服务实例
+- `turn` 是 `loop.turn` 的快捷方式——用户不用写 `dsh.loop.turn()`
+- 返回的 `MiniDsh` 对象同时暴露高层（`turn`）和底层（`host/loop/log/registry`）接口
+
+### 3.3 内置工具
+
+| 工具 | 说明 | 参数 schema | 权限 |
+|---|---|---|---|
+| `calc` | 安全算术计算器（只允许数字和 + - * / ( ) .） | `{ expr: string }` | 无 |
+| `echo` | 回声（测试用） | `{ msg: string }` | 无 |
+| `readFile` | 读内存 FS 文件 | `{ path: string }` | 无 |
+| `writeFile` | 写内存 FS 文件 | `{ path, content }` | 无 |
+| `listDir` | 列内存 FS 目录 | `{ prefix: string }` | 无 |
 
 所有工具都带 JSON Schema 参数验证（第 7 章）。
 
-### MiniDshOptions
+#### `calc` 工具的安全设计
+
+```ts
+export const calcTool: Tool = {
+  name: 'calc',
+  description: '算术计算器。参数: { "expr": "1+2*3" }',
+  parameters: {
+    type: 'object',
+    properties: { expr: { type: 'string', description: '算术表达式' } },
+    required: ['expr'],
+  },
+  handler: async (args) => {
+    const { expr } = args as { expr: string }
+    if (!/^[\d+\-*/().\s]+$/.test(expr)) {           // 白名单验证
+      throw new Error(`calc: expression contains invalid characters: "${expr}"`)
+    }
+    return new Function(`return (${expr})`)()         // 安全执行
+  },
+}
+```
+
+- 正则 `/^[\d+\-*/().\s]+$/` 只允许数字和运算符——防止代码注入
+- `new Function` 比 `eval` 安全一点（不访问局部作用域），但仍需白名单
+- 模型传 `expr: "1+2*3"` → 验证通过 → `return (1+2*3)` → 7
+- 模型传 `expr: "require('fs')"` → 正则不通过 → 抛错
+
+### 3.4 MiniDshOptions
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
@@ -120,6 +252,8 @@ createMiniDsh(options)
 
 ## 4. CLI 入口
 
+### 4.1 用法
+
 ```sh
 # 用真实 DeepSeek（需设 DEEPSEEK_API_KEY）
 pnpm --filter @tutorial/mini-dsh cli
@@ -129,13 +263,75 @@ pnpm --filter @tutorial/mini-dsh cli -- --mock
 
 # 指定模型
 pnpm --filter @tutorial/mini-dsh cli -- --model deepseek-reasoner
+
+# 限制最大 step 数
+pnpm --filter @tutorial/mini-dsh cli -- --max-steps 10
 ```
 
-交互命令：
-- 直接输入消息 → 对话
-- `/exit` → 退出
-- `/log` → 打印 session log（所有事件）
-- `/tools` → 列出已注册工具
+### 4.2 交互命令
+
+| 命令 | 说明 |
+|---|---|
+| 直接输入消息 | 对话 |
+| `/exit` | 退出 |
+| `/log` | 打印 session log（所有事件） |
+| `/tools` | 列出已注册工具 |
+
+### 4.3 CLI 逐行讲解
+
+```ts
+async function main(): Promise<void> {
+  const args = process.argv.slice(2)          // 去掉 node 和脚本路径
+  const useMock = args.includes('--mock')     // 检查 --mock 标志
+  const modelIdx = args.indexOf('--model')
+  const model = modelIdx >= 0 ? args[modelIdx + 1] : 'deepseek-chat'  // --model 后面取参数
+  const maxStepsIdx = args.indexOf('--max-steps')
+  const maxSteps = maxStepsIdx >= 0 ? parseInt(args[maxStepsIdx + 1], 10) : 20
+```
+
+- `process.argv`——命令行参数数组。`[0]=node路径, [1]=脚本路径, [2...]=参数`
+- 手动解析——不引入 `commander` 等库，保持零依赖
+- `args.indexOf('--model')` 找到 `--model` 的位置，下一个元素就是值
+
+```ts
+  const dsh = await createMiniDsh({
+    apiKey: useMock ? undefined : apiKey,
+    model,
+    maxSteps,
+    llm: useMock
+      ? createMockLlm([{ content: '我是 mock 助手。...' }])
+      : undefined,
+  })
+```
+
+- `useMock` 时传 mock LLM，否则传 undefined（让 createMiniDsh 根据 apiKey 决定）
+
+```ts
+  const readline = await import('node:readline/promises')  // 动态 import
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+
+  while (true) {
+    const input = await rl.question('\n你> ').catch(() => null)
+    if (input === null) break  // EOF（Ctrl+D）
+
+    const trimmed = input.trim()
+    if (trimmed === '') continue       // 空行跳过
+    if (trimmed === '/exit') break     // 退出
+    if (trimmed === '/log') { ... }    // 打印日志
+    if (trimmed === '/tools') { ... }  // 列工具
+
+    try {
+      const reply = await dsh.turn(trimmed)
+      console.log(`\n助手> ${reply}`)
+    } catch (err) {
+      console.log(`\n[错误] ${(err as Error).message}`)
+    }
+  }
+```
+
+- `await import('node:readline/promises')`——动态 import，ESM 方式加载 Node.js 内置模块
+- `.catch(() => null)`——EOF（Ctrl+D）时 question 抛错，catch 成 null 退出循环
+- `try/catch`——turn 可能抛错（如 LLM API 错误），捕获后打印而非崩溃
 
 ---
 
@@ -153,13 +349,38 @@ pnpm --filter @tutorial/mini-dsh cli -- --model deepseek-reasoner
 | 08 LLM 适配器 | DeepSeek API + SSE | createDeepSeekLlm provider |
 | 09 Profile/Bundle | 分层配置 | bootBundle 组合 profiles |
 
+**图示：createMiniDsh 组装全景**
+
+```
+createMiniDsh()
+  │
+  ├─ SessionPlugin (Ch 04) ──→ SessionLog ──→ dsh.log
+  ├─ ToolRegistryPlugin (Ch 07) ──→ ToolRegistry ──→ dsh.registry
+  │    ├─ BuiltinToolsPlugin ──→ calc, echo
+  │    └─ MemoryFsToolsPlugin ──→ readFile, writeFile, listDir
+  ├─ AgentLoopPlugin (Ch 06) ──→ AgentLoop ──→ dsh.loop ──→ dsh.turn()
+  └─ LlmPlugin (Ch 05+08) ──→ LlmSeam ──→ DeepSeek/Mock provider
+                                    ↓
+                          dsh.turn("1+1=?")
+                                    ↓
+                          AgentLoop.run()
+                                    ↓
+                    ┌─────────────────────────────┐
+                    │ Step 1: LLM → "调用 calc"    │
+                    │ tool.executeCall("calc")     │
+                    │ Step 2: LLM → "1+1=2"        │
+                    └─────────────────────────────┘
+                                    ↓
+                          "1+1=2"
+```
+
 **10 章串成完整 agent**——每一章都是前一章的渐进增强，没有推翻重来。
 
 ---
 
 ## 6. 怎么扩展 mini-dsh
 
-### 加一个工具
+### 6.1 加一个工具
 
 ```ts
 const dsh = await createMiniDsh({
@@ -173,12 +394,12 @@ const dsh = await createMiniDsh({
         parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
         handler: async (args) => `晴天 ${(args as { city: string }).city}`,
       })
-    }, ['core/tools']),
+    }, ['core/tools']),  // requires core/tools（保证 ToolRegistry 先装）
   ],
 })
 ```
 
-### 换 LLM 后端
+### 6.2 换 LLM 后端
 
 ```ts
 const dsh = await createMiniDsh({
@@ -186,7 +407,7 @@ const dsh = await createMiniDsh({
 })
 ```
 
-### 监听事件做 telemetry
+### 6.3 监听事件做 telemetry
 
 ```ts
 const dsh = await createMiniDsh({ apiKey: 'sk-...' })
@@ -194,6 +415,29 @@ dsh.host.ctx.on('tool/call', (p) => console.log(`[tool] ${p.name}(${JSON.stringi
 dsh.host.ctx.on('turn/end', () => console.log(`[turn] ${dsh.log.length} events`))
 
 await dsh.turn('帮我算 1+1')
+```
+
+### 6.4 运行时动态加工具
+
+```ts
+const dsh = await createMiniDsh({ apiKey: 'sk-...' })
+
+// 先对话
+await dsh.turn('你好')
+
+// 运行时加工具
+await dsh.host.mount(definePlugin('tool:time', (ctx) => {
+  const registry = ctx.consume(ToolRegistryKey)
+  registerTool(ctx, registry, {
+    name: 'now',
+    description: '当前时间',
+    parameters: { type: 'object' },
+    handler: async () => new Date().toISOString(),
+  })
+}, ['core/tools']))
+
+// 现在模型能用 now 工具了
+await dsh.turn('现在几点？')
 ```
 
 ---
@@ -206,6 +450,26 @@ await dsh.turn('帮我算 1+1')
 | CLI 入口 | `python -m my_agent` + `argparse` + `input()` 循环 |
 | 内置工具 | 预注册的 `@tool` 装饰器函数 |
 | MiniDsh 对象 | Agent 实例（封装所有组件） |
+| `dsh.turn()` | `agent.run("message")` |
+| `extraPlugins` | `agent.add_tool(my_tool)` |
+| `dsh.log` | `agent.history`（对话历史） |
+
+Python 的类似模式：
+
+```python
+from some_framework import Agent, DeepSeekLLM, tool
+
+# 一行启动
+agent = Agent(
+    llm=DeepSeekLLM(api_key="sk-..."),
+    tools=[calc_tool, read_file_tool],
+    max_steps=20,
+)
+
+# 对话
+reply = await agent.run("1+1=?")
+print(reply)  # "1+1=2"
+```
 
 ---
 
@@ -214,6 +478,11 @@ await dsh.turn('帮我算 1+1')
 ### Q1: 不传 apiKey 也不传 llm 会怎样？
 
 默认用 mock LLM（返回固定回复）。这让你不配 API key 也能跑起来——适合快速试用和测试。
+
+```ts
+const dsh = await createMiniDsh()  // 啥都不传
+await dsh.turn('hi')  // → "(mock LLM: no apiKey provided)"
+```
 
 ### Q2: extraPlugins 的依赖怎么处理？
 
@@ -226,6 +495,18 @@ await dsh.turn('帮我算 1+1')
 ### Q4: 能在运行时加工具吗？
 
 能。`dsh.host.mount(definePlugin(...))` 运行时挂插件。工具注册是可逆 effect，unmount 时自动移除。
+
+### Q5: calc 工具用 `new Function` 安全吗？
+
+有白名单正则保护——只允许数字和 `+-*/().` ，不允许字母。所以 `require('fs')` 会被正则拒绝。但生产环境建议用表达式解析库（如 `mathjs`）而非 `new Function`。
+
+### Q6: 为什么 CLI 用动态 import readline？
+
+```ts
+const readline = await import('node:readline/promises')
+```
+
+因为 `node:readline/promises` 是 Node.js 内置模块，在 ESM 模式下用动态 import 更兼容。静态 import 在某些打包配置下可能有问题。且 readline 只在 CLI 模式需要，动态 import 让库代码不依赖 readline。
 
 ---
 
@@ -246,6 +527,8 @@ await dsh.turn('帮我算 1+1')
 | Web UI | ⬜ | ✅ React + Vite |
 | Python SDK | ⬜ | ✅ |
 | MCP | ⬜ | ✅ |
+| 持久化 | ⬜ | ✅ |
+| 并发/中断恢复 | ⬜ | ✅ |
 
 mini-dsh 复刻了 dsh 的**核心架构理念**，省略了生产级功能——这些是 Part 2 加分章节的内容。
 
@@ -260,6 +543,7 @@ mini-dsh 复刻了 dsh 的**核心架构理念**，省略了生产级功能—�
 | 可下沉 | host/loop/log/registry 暴露底层 | 需要定制时不用重写 |
 | 渐进构建 | 10 章逐步搭建，无推翻 | 每章都是前一章的增强 |
 | 端到端可用 | CLI 能跑真实对话 | 不是玩具——是可用的 agent |
+| 安全默认 | calc 白名单 + mock 兜底 | 生产级安全默认值 |
 
 ---
 
