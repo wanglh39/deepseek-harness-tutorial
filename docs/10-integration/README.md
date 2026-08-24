@@ -1,12 +1,58 @@
 # 第 10 章：整合（mini-dsh 收官）
 
-> **目标**：把 1-9 章串成完整 mini-dsh。`createMiniDsh()` 工厂函数一行启动完整 agent，CLI 入口（`pnpm cli`）跑真实对话，端到端集成测试覆盖完整对话流。这是 mini-dsh 的收官章。
+> **目标**：把 1-9 章串成完整 mini-dsh。`createMiniDsh()` 工厂函数一行启动完整 agent，CLI 入口跑真实对话，端到端集成测试覆盖完整对话流。这是 mini-dsh 的收官章。
 >
 > 产出：`mini-dsh.ts`（工厂 + 内置工具），`cli.ts`（CLI 入口），`integration.test.ts`（14 个端到端测试）。
 
 ---
 
-## 1. 一行启动
+## 1. 设计动机：为什么需要工厂函数
+
+### 1.1 前 9 章的门槛
+
+前 9 章用 mini-dsh 要写一堆 boot 代码：
+
+```ts
+const host = new PluginHost()
+await host.boot([
+  createSessionPlugin(),
+  createToolRegistryPlugin(),
+  createLlmPlugin(createDeepSeekLlm({ apiKey: '...' })),
+  createAgentLoopPlugin(),
+])
+// 还要注册工具...
+const loop = host.ctx.consume(AgentLoopKey)
+const reply = await loop.turn('hi')
+```
+
+对初学者太复杂——要了解插件、seam、boot 顺序。**大多数用户只想跑一个 agent**，不想管这些。
+
+### 1.2 门面模式
+
+`createMiniDsh()` 是**门面（Facade）**——把 9 章的复杂度封装在一行调用里：
+
+```ts
+const dsh = await createMiniDsh({ apiKey: process.env.DEEPSEEK_API_KEY! })
+const reply = await dsh.turn('1+1=?')
+```
+
+**一行启动，开箱即用。** 想深度定制再下沉到 `dsh.host` / `dsh.loop` / `bootBundle`。
+
+### 1.3 心智模型：渐进式 API
+
+```
+createMiniDsh(options)     ← 90% 用户：一行启动
+    ↓ 需要更多控制
+bootBundle(host, profiles, bundle)  ← 10% 用户：自定义 profile
+    ↓ 需要完全控制
+host.boot(plugins)         ← 1% 用户：手动 boot
+```
+
+每层暴露更多控制权，但上层封装了下层的复杂度。
+
+---
+
+## 2. 一行启动
 
 ```ts
 import { createMiniDsh } from '@tutorial/mini-dsh'
@@ -24,11 +70,9 @@ const reply2 = await dsh2.turn('hi')
 console.log(reply2)  // "hello"
 ```
 
-**一行启动，开箱即用。** 用户不需要了解插件/seam/profile 细节——想深度定制再下沉到 `bootBundle`。
-
 ---
 
-## 2. createMiniDsh 做了什么
+## 3. createMiniDsh 做了什么
 
 ```
 createMiniDsh(options)
@@ -74,7 +118,7 @@ createMiniDsh(options)
 
 ---
 
-## 3. CLI 入口
+## 4. CLI 入口
 
 ```sh
 # 用真实 DeepSeek（需设 DEEPSEEK_API_KEY）
@@ -85,9 +129,6 @@ pnpm --filter @tutorial/mini-dsh cli -- --mock
 
 # 指定模型
 pnpm --filter @tutorial/mini-dsh cli -- --model deepseek-reasoner
-
-# 限制 maxSteps
-pnpm --filter @tutorial/mini-dsh cli -- --max-steps 10
 ```
 
 交互命令：
@@ -98,7 +139,7 @@ pnpm --filter @tutorial/mini-dsh cli -- --max-steps 10
 
 ---
 
-## 4. 1-9 章能力总览
+## 5. 1-9 章能力总览
 
 | 章 | 能力 | 在 createMiniDsh 里的体现 |
 |---|---|---|
@@ -113,23 +154,6 @@ pnpm --filter @tutorial/mini-dsh cli -- --max-steps 10
 | 09 Profile/Bundle | 分层配置 | bootBundle 组合 profiles |
 
 **10 章串成完整 agent**——每一章都是前一章的渐进增强，没有推翻重来。
-
----
-
-## 5. 端到端测试
-
-```sh
-pnpm --filter @tutorial/mini-dsh test
-```
-
-`test/integration.test.ts`（14 个测试）覆盖：
-- **基本对话**：mock LLM 一轮、无 apiKey 默认 mock
-- **工具调用**：calc/echo/内存FS 端到端、schema 验证失败
-- **多轮对话**：连续两轮 log 累积
-- **配置**：config 可读、自定义 LLM 优先于 apiKey
-- **额外插件**：extraPlugins 注册额外工具
-- **完整事件流**：含工具调用的完整事件序列、deriveMessages 投影正确
-- **registry**：内置工具已注册、specs 含所有工具
 
 ---
 
@@ -157,7 +181,6 @@ const dsh = await createMiniDsh({
 ### 换 LLM 后端
 
 ```ts
-// 用 OpenAI 兼容 API
 const dsh = await createMiniDsh({
   llm: createDeepSeekLlm({ apiKey: 'sk-...', baseUrl: 'https://api.openai.com' }),
 })
@@ -183,11 +206,52 @@ await dsh.turn('帮我算 1+1')
 | CLI 入口 | `python -m my_agent` + `argparse` + `input()` 循环 |
 | 内置工具 | 预注册的 `@tool` 装饰器函数 |
 | MiniDsh 对象 | Agent 实例（封装所有组件） |
-| 一行启动 | `python -c "from my_agent import Agent; Agent().run()"` |
 
 ---
 
-## 8. 本章学到的 dsh 理念
+## 8. 常见陷阱与 FAQ
+
+### Q1: 不传 apiKey 也不传 llm 会怎样？
+
+默认用 mock LLM（返回固定回复）。这让你不配 API key 也能跑起来——适合快速试用和测试。
+
+### Q2: extraPlugins 的依赖怎么处理？
+
+`bootBundle` 合并所有插件后，`host.boot` 自动拓扑排序。你的插件声明 `requires: ['core/tools']`，即使 core/tools 在 base profile 里，boot 也会保证 core/tools 先装。
+
+### Q3: dsh.turn 和 dsh.loop.turn 一样吗？
+
+一样。`dsh.turn(msg)` 是 `dsh.loop.turn(msg)` 的快捷方式。`dsh.loop` 是底层的 AgentLoop 实例，暴露更多控制权。
+
+### Q4: 能在运行时加工具吗？
+
+能。`dsh.host.mount(definePlugin(...))` 运行时挂插件。工具注册是可逆 effect，unmount 时自动移除。
+
+---
+
+## 9. mini-dsh vs 真实 dsh
+
+| 方面 | mini-dsh | 真实 dsh |
+|---|---|---|
+| 插件系统 | ✅ | ✅ Cordis 框架 |
+| 可逆 effect | ✅ | ✅ |
+| 类型化事件 | ✅ | ✅ |
+| Session Log | ✅ | ✅ |
+| Capability Seam | ✅ | ✅ |
+| Agent Loop | ✅ | ✅ |
+| 工具管道 | ✅ | ✅ |
+| LLM 适配器 | ✅ | ✅ |
+| Profile/Bundle | ✅ | ✅ |
+| 沙箱 | ⬜ | ✅ Landlock + seccomp |
+| Web UI | ⬜ | ✅ React + Vite |
+| Python SDK | ⬜ | ✅ |
+| MCP | ⬜ | ✅ |
+
+mini-dsh 复刻了 dsh 的**核心架构理念**，省略了生产级功能——这些是 Part 2 加分章节的内容。
+
+---
+
+## 10. 本章学到的 dsh 理念
 
 | 理念 | 本章实现 | dsh 对应 |
 |---|---|---|
@@ -199,29 +263,7 @@ await dsh.turn('帮我算 1+1')
 
 ---
 
-## 9. mini-dsh vs 真实 dsh
-
-| 方面 | mini-dsh | 真实 dsh |
-|---|---|---|
-| 插件系统 | ✅ Plugin + PluginHost | ✅ Cordis 框架 |
-| 可逆 effect | ✅ onDispose/effect | ✅ Cordis 的 effect |
-| 类型化事件 | ✅ Serial + Waterfall | ✅ Cordis 的 typed events |
-| Session Log | ✅ append-only + deriveMessages | ✅ 完整事件流 |
-| Capability Seam | ✅ Seam 三角色 | ✅ ctx.fs / ctx.shell / ctx.llm |
-| Agent Loop | ✅ Turn/Step | ✅ Turn/Step 状态机 |
-| 工具管道 | ✅ Schema + 权限 | ✅ JSON Schema + 权限 + 并行 |
-| LLM 适配器 | ✅ DeepSeek + SSE | ✅ 多 LLM 后端 |
-| Profile/Bundle | ✅ 分层配置 | ✅ 完整 profile/bundle 系统 |
-| 沙箱 | ⬜ 未实现 | ✅ Landlock + seccomp |
-| Web UI | ⬜ 未实现 | ✅ React + Vite |
-| Python SDK | ⬜ 未实现 | ✅ dsh-python |
-| MCP | ⬜ 未实现 | ✅ MCP server |
-
-mini-dsh 复刻了 dsh 的**核心架构理念**，省略了生产级功能（沙箱、UI、SDK、MCP）——这些是 Part 2 加分章节的内容。
-
----
-
-## 10. 全部 10 章完成
+## 11. 全部 10 章完成
 
 | 章 | 测试 | 累计 |
 |---|---|---|
@@ -238,6 +280,6 @@ mini-dsh 复刻了 dsh 的**核心架构理念**，省略了生产级功能（�
 
 **164 个测试，11 个测试文件，0 依赖（除 vitest/typescript/tsx 开发依赖）。**
 
-mini-dsh 的 10 章旅程到此结束。你从零开始，用 TypeScript 渐进式复刻了 DeepSeek Harness 的核心架构——万物皆插件、可逆 effect、类型化事件、Session Log、Capability Seam、Agent Loop、工具管道、LLM 适配器、Profile/Bundle。每一章都是可运行的、有测试的、有文档的。
+mini-dsh 的 10 章旅程到此结束。你从零开始，用 TypeScript 渐进式复刻了 DeepSeek Harness 的核心架构——每一章都是可运行的、有测试的、有文档的。
 
-**接下来**：Part 2 加分章节（Python SDK 接入、mini MCP server、极简 Web UI）——如果你想继续。
+**接下来**：Part 2 加分章节（Python SDK 接入、mini MCP server、极简 Web UI）。

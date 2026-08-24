@@ -6,32 +6,128 @@
 
 ---
 
-## 1. dsh 的事件体系
+## 1. 设计动机：为什么需要两种事件模式
+
+### 1.1 一个场景引出问题
+
+假设你想给 agent 的每次 LLM 请求加**日志**和**审批**：
+
+- **日志**：记录请求和响应，不影响请求本身（旁观者）
+- **审批**：检查请求是否被允许，可能**拒绝**（拦截者）
+
+这两种需求性质不同：
+
+| 需求 | 性质 | 能拦截? | 能改写请求? | 需要等下游完成? |
+|---|---|---|---|---|
+| 日志 | 旁观 | 不能 | 不能 | 是（要记录响应） |
+| 审批 | 拦截 | 能 | 能 | 不一定 |
+
+如果只有一种事件模式（像 Part 0 的 EventBus），日志和审批混在一起，很难表达"审批可以终止链条，日志只能旁观"。
+
+### 1.2 dsh 的解决方案：两种模式
+
+| 模式 | 语义 | 监听器要调 next? | 适合 |
+|---|---|---|---|
+| **serial** | 依次 await，独立观察 | 不需要 | 日志、遥测、广播 |
+| **waterfall** | 洋葱链条，可拦截/改写/拒绝 | **必须** | 审批、重试、改写、中间件 |
+
+serial 就是普通的观察者模式——多个监听器各自处理，互不干涉。waterfall 是 Koa/Express 中间件那种洋葱模型——每个 handler 可以在 `next` 前后做事，甚至不调 `next` 来拦截。
+
+### 1.3 心智模型
+
+**serial = 广播电台**：电台发信号，所有收音机各自接收，互不影响。
+
+```
+emit('greeting', payload)
+  → 监听器A(payload)   独立处理
+  → 监听器B(payload)   独立处理
+  → 监听器C(payload)   独立处理
+```
+
+**waterfall = 洋葱**：一层包一层，请求从外穿到里，响应从里穿到外。每一层都可以在穿入前/穿出后做事，甚至不让请求穿过（拦截）。
+
+```
+handlerA before → handlerB before → terminal → handlerB after → handlerA after
+     外层                                    里层
+```
+
+---
+
+## 2. dsh 的事件体系
 
 dsh 说："Events are the extension points, and picking the right domain is the first decision in most changes."
 
 三种事件域 + 两种执行模式：
 
 | 事件域 | 用途 | 执行模式 | 本章 |
-|---|---|---|--- |
+|---|---|---|---|
 | **Session 事件** | 持久事实，append 到日志 + 广播 | serial | 第 4 章深入 |
 | **Agent 事件** (`agent/*`) | 实时观察/拦截进行中的工作 | waterfall + serial | 本章 |
 | **Capability 事件** (`fs/*` `tools/*`) | 给 seam 挂策略/适配器 | waterfall | 第 5、7 章 |
-
-两种执行模式：
-
-| 模式 | 语义 | 监听器要调 next? | 类比 |
-|---|---|---|---|
-| **serial** | 依次 await，独立观察 | 不需要 | Python 信号/观察者 |
-| **waterfall** | 洋葱链条，可拦截/改写/拒绝 | **必须** | Koa 中间件 |
 
 > dsh 原文："`agent/pre-step`, `agent/request`, `llm/stream`, and the three `tools/*` events are waterfalls, whose listeners must call `next()` to delegate; `agent/turn-stopping` is serial and has no `next()`."
 
 ---
 
-## 2. Serial 事件
+## 3. Serial 事件（逐行讲解）
 
-和 Part 0 的 EventBus 类似，但现在**整合进 Context**，注册自动跟踪到 scope：
+### 3.1 SerialBus
+
+```ts
+export class SerialBus {
+  private readonly handlers = new Map<string, Set<(p: unknown) => void | Promise<void>>>()
+
+  on<T>(event: string, handler: (payload: T) => void | Promise<void>): Disposable {
+    let set = this.handlers.get(event)
+    if (set === undefined) {
+      set = new Set()
+      this.handlers.set(event, set)
+    }
+    const stored = handler as (p: unknown) => void | Promise<void>
+    set.add(stored)
+    return {
+      dispose: () => { set!.delete(stored) },
+    }
+  }
+
+  async emit<T>(event: string, payload: T): Promise<void> {
+    const set = this.handlers.get(event)
+    if (set === undefined) return
+    for (const handler of [...set]) {
+      await handler(payload)
+    }
+  }
+}
+```
+
+逐行：
+- `handlers = new Map<string, Set<...>>()`：事件名 → 监听器集合。用 Set 去重
+- `on<T>(event, handler)`：泛型 T 是 payload 类型，调用时指定
+- `[...set]`：**复制一份再遍历**——避免遍历中有人 dispose 导致 Set 边遍历边改
+- `await handler(payload)`：**依次 await**（串行），一个完了再下一个
+
+### 3.2 整合进 Context
+
+```ts
+// context.ts
+on<T>(event: string, handler: (payload: T) => void | Promise<void>): Disposable {
+  const d = this.eventBus.serial.on(event, handler)
+  this.track(d)          // ★ 自动跟踪到当前 scope
+  return d
+}
+
+async emit<T>(event: string, payload: T): Promise<void> {
+  return this.eventBus.serial.emit(event, payload)
+}
+```
+
+`track` 把监听器的 Disposable 纯入当前插件的 scope。于是：
+- **unmount 插件** → scope.dispose → 监听器自动移除
+- **install 失败** → 事务性回滚 → 已注册的监听器自动撤销
+
+**事件注册和 `provide`/`mount`/`effect` 一样，统一是可逆 effect**，插件作者不需要手动取消监听。
+
+### 3.3 用法
 
 ```ts
 // 注册（自动可逆）
@@ -41,15 +137,28 @@ ctx.on<{ msg: string }>('greeting', (p) => console.log(p.msg))
 await ctx.emit('greeting', { msg: 'hi' })
 ```
 
-多个监听器按注册顺序依次 `await`，互不干涉（除了顺序）。用于"广播观察"——多个插件各自记录/响应同一事件。
+多个监听器按注册顺序依次 `await`，互不干涉。
 
 ---
 
-## 3. Waterfall 事件（核心新概念）
+## 4. Waterfall 事件（核心新概念）
 
-### 3.1 洋葱模型
+### 4.1 WaterfallHandler 类型
 
-waterfall 的监听器形成一个**链条**，每个像 Koa 中间件：
+```ts
+export type WaterfallHandler<P, R> = (
+  payload: P,
+  next: (payload: P) => Promise<R>,
+) => Promise<R>
+```
+
+- `P`：请求类型（payload）
+- `R`：响应类型（返回值）
+- `next: (payload: P) => Promise<R>`：委托函数，调它把请求传给下一层
+
+**关键**：handler **必须**调 `next` 才能继续链条。不调 = 拦截。
+
+### 4.2 洋葱模型
 
 ```ts
 ctx.onWaterfall<Request, Response>('agent/request', async (req, next) => {
@@ -72,7 +181,19 @@ A-before → B-before → terminal → B-after → A-after
 
 像洋葱：A 包 B 包 terminal，从外往里进，再从里往外出。
 
-### 3.3 三种拦截方式
+```
+         ┌── handler A ──┐
+         │   ┌── handler B ──┐
+         │   │   ┌── terminal ──┐
+         │   │   │   callLLM()  │
+         │   │   └──────────────┘
+         │   └──────────────────┘
+         └──────────────────────┘
+  A-before  B-before  terminal  B-after  A-after
+  ──────────────────────→ 时间 ──────────────────────→
+```
+
+### 4.3 三种拦截方式
 
 ```ts
 // 1. 拦截：不调 next，直接返回（terminal 不执行）
@@ -92,7 +213,7 @@ ctx.onWaterfall('req', async (p, next) => {
 })
 ```
 
-### 3.4 terminal —— 链条尽头
+### 4.4 terminal —— 链条尽头
 
 ```ts
 const result = await ctx.emitWaterfall('req', payload, async (p) => {
@@ -107,47 +228,123 @@ const result = await ctx.emitWaterfall('req', payload, async (p) => {
 
 ---
 
-## 4. 实现：洋葱模型
+## 5. 实现：洋葱模型的逆序包装（逐行讲解）
+
+这是本章最精妙的代码：
 
 ```ts
-async emitWaterfall<P, R>(event, payload, terminal): Promise<R> {
-  const list = this.handlers.get(event) ?? []
-  // 从 terminal 开始，逆序包装每个 handler
-  let chain = terminal
+async emitWaterfall<P, R>(
+  event: string,
+  payload: P,
+  terminal: (payload: P) => Promise<R>,
+): Promise<R> {
+  const list = this.handlers.get(event)
+  if (list === undefined || list.length === 0) {
+    return terminal(payload)     // 没有 handler，直接调 terminal
+  }
+
+  // 从 terminal 开始，逆序包装每个 handler（洋葱模型）
+  let chain: (p: P) => Promise<R> = terminal
   for (let i = list.length - 1; i >= 0; i--) {
-    const handler = list[i]!
+    const handler = list[i]! as WaterfallHandler<P, R>
     const prev = chain
-    chain = (p) => handler(p, prev)   // handler 的 next = prev（下一层）
+    chain = (p: P) => handler(p, prev)   // handler 的 next = prev（下一层）
   }
   return chain(payload)
 }
 ```
 
-逆序包装：先注册的 handler 在最外层（最先预处理、最后后置）。每个 handler 的 `next` 就是"下一层 chain"。
+逐行讲解：
+
+- `let chain = terminal`：从 terminal 开始，它是"最里层"
+- `for (let i = list.length - 1; i >= 0; i--)`：**逆序**遍历 handler（从最后注册的往前）
+- `const prev = chain`：保存"当前的下一层"
+- `chain = (p) => handler(p, prev)`：把 handler 包在 prev 外面，handler 的 `next` 就是 prev
+
+**图示：逆序包装过程**
+
+假设有 3 个 handler [A, B, C]（A 先注册）：
+
+```
+初始：chain = terminal
+
+i=2 (C):
+  prev = terminal
+  chain = (p) => C(p, terminal)           // C 包 terminal
+
+i=1 (B):
+  prev = (p) => C(p, terminal)
+  chain = (p) => B(p, C_chain)            // B 包 (C 包 terminal)
+
+i=0 (A):
+  prev = (p) => B(p, C_chain)
+  chain = (p) => A(p, B_chain)            // A 包 (B 包 (C 包 terminal))
+
+最终调用 chain(payload):
+  A(payload, B_chain)
+    → A 的 next(payload) = B(payload, C_chain)
+      → B 的 next(payload) = C(payload, terminal)
+        → C 的 next(payload) = terminal(payload)
+```
+
+**为什么逆序**：我们要先注册的 handler 在**最外层**（最先预处理、最后后置）。逆序包装使得 A（先注册）包在最外面。
+
+### 5.1 实际执行顺序验证
+
+```ts
+bus.onWaterfall('req', async (p, next) => {
+  console.log('A before')       // 1
+  const r = await next(p)
+  console.log('A after')        // 6
+  return r
+})
+bus.onWaterfall('req', async (p, next) => {
+  console.log('B before')       // 2
+  const r = await next(p)
+  console.log('B after')        // 5
+  return r
+})
+await bus.emitWaterfall('req', payload, async (p) => {
+  console.log('terminal')       // 3
+  return result                 // 4（返回后 B after, A after）
+})
+```
+
+输出：`A before → B before → terminal → B after → A after` ✅
 
 ---
 
-## 5. 事件是可逆 effect
+## 6. 事件是可逆 effect
 
 ```ts
 // context.ts
-on<T>(event: string, handler): Disposable {
-  const d = this.eventBus.serial.on(event, handler)
+onWaterfall<P, R>(event: string, handler: WaterfallHandler<P, R>): Disposable {
+  const d = this.eventBus.waterfall.onWaterfall(event, handler)
   this.track(d)          // ★ 自动跟踪到当前 scope
   return d
 }
 ```
 
-`track` 把监听器的 Disposable 纯入当前插件的 scope。于是：
+和 serial 一样，waterfall handler 的注册也自动跟踪到 scope。卸载/回滚时自动撤销。
 
-- **unmount 插件** → scope.dispose → 监听器自动移除
-- **install 失败** → 事务性回滚 → 已注册的监听器自动撤销
+**WaterfallBus 的 dispose 实现**：
 
-事件注册和 `provide`/`mount`/`effect` 一样，**统一是可逆 effect**，插件作者不需要手动取消监听。
+```ts
+return {
+  dispose: () => {
+    const list = this.handlers.get(event)
+    if (list === undefined) return
+    const idx = list.indexOf(stored)
+    if (idx !== -1) list.splice(idx, 1)   // 从数组里删
+  },
+}
+```
+
+用 `splice` 从数组里删——注意删后 `emitWaterfall` 重建链条时就不会包含它了。
 
 ---
 
-## 6. Python 类比
+## 7. Python 类比
 
 | 本章概念 | Python 类比 |
 |---|---|
@@ -168,7 +365,7 @@ async def middleware(scope, receive, send):
 
 ---
 
-## 7. 运行
+## 8. 运行与调试
 
 ```sh
 pnpm --filter @tutorial/mini-dsh test
@@ -181,18 +378,60 @@ pnpm --filter @tutorial/mini-dsh test
 - `unmount 后监听器不再触发` —— 事件可逆
 - `install 失败 → 已注册的事件监听回滚` —— 事务性
 
+### 调试技巧
+
+**观察洋葱顺序**：在 handler 的 before/after 里加 `console.log`，emit 后看打印顺序。
+
+**验证拦截**：写一个不调 next 的 handler，在 terminal 里加 `console.log`，验证 terminal 不打印。
+
 ---
 
-## 8. 练习（可选）
+## 9. 常见陷阱与 FAQ
+
+### Q1: waterfall handler 忘了调 next 会怎样？
+
+链条在此终止，terminal 和后续 handler 都不执行。这**不报错**——拦截是合法行为。但如果你不是故意拦截，就是 bug：下游静默不执行，很难排查。
+
+**建议**：如果你写的是"旁观型" handler（日志、遥测），确保总是 `return await next(p)`。如果可能拦截，加注释说明。
+
+### Q2: serial 和 waterfall 能混用同一事件名吗？
+
+在 mini-dsh 里，`SerialBus` 和 `WaterfallBus` 是独立的——同一个事件名在两个 bus 里各自有 handler。`ctx.on` 注册到 serial，`ctx.onWaterfall` 注册到 waterfall，互不影响。
+
+dsh 的真实实现里，每个事件名**固定**是 serial 或 waterfall（由 `SessionEventMap` 声明），不能混用。mini-dsh 简化了。
+
+### Q3: waterfall handler 的注册顺序由什么决定？
+
+注册顺序 = install 顺序 = `boot` 数组顺序 / `ctx.mount` 调用顺序。先注册的在最外层。
+
+dsh 里由 bundle 层叠顺序决定——后层覆盖先层，所以后层的 handler 包在外层。这让你能在配置层面控制中间件顺序。
+
+### Q4: `emitWaterfall` 每次都重建链条，性能如何？
+
+每次 emit 都从 handler 列表逆序包装一遍链条。如果 handler 很多且 emit 频繁，有开销。dsh 的真实实现会缓存链条（handler 不变时复用）。mini-dsh 简化了——教学清晰优先。
+
+### Q5: serial 的 `await` 顺序重要吗？
+
+重要。serial 依次 await，如果 handlerA 很慢，handlerB 要等。如果需要并行，不要用 serial——自己 `Promise.all`。但 dsh 的事件设计倾向串行（可预测、可调试）。
+
+---
+
+## 10. 练习（可选）
 
 1. **三层 waterfall**：写 3 个 handler，验证洋葱顺序是 A-before→B-before→C-before→terminal→C-after→B-after→A-after。
+
 2. **审批拦截**：写一个 waterfall handler，检查 payload 里的 `approved` 字段，未审批则不调 next 直接返回 `{ error: 'denied' }`。
+
 3. **日志中间件**：用 waterfall 给 `agent/request` 织一层日志：记录请求时间、调 next、记录耗时。
-4. **思考**：如果两个插件都注册了同一 waterfall 事件的 handler，顺序由什么决定？（答：注册顺序 = install 顺序 = boot 数组顺序 / mount 调用顺序。dsh 里由 bundle 层叠顺序决定。）
+
+4. **改写 payload**：写一个 handler 给 payload 注入额外字段，验证 terminal 收到的是改写后的 payload。
+
+5. **思考**：如果两个插件都注册了同一 waterfall 事件的 handler，顺序由什么决定？
+   > 答：注册顺序 = install 顺序 = boot 数组顺序 / mount 调用顺序。dsh 里由 bundle 层叠顺序决定。
 
 ---
 
-## 9. 本章学到的 dsh 理念
+## 11. 本章学到的 dsh 理念
 
 | 理念 | 本章实现 | dsh 对应 |
 |---|---|---|
@@ -200,9 +439,10 @@ pnpm --filter @tutorial/mini-dsh test
 | waterfall 事件 | `ctx.onWaterfall` / `ctx.emitWaterfall` | `agent/pre-step` / `agent/request` / `llm/stream` / `tools/*` |
 | 事件是扩展点 | 插件通过事件接入，不改核心 | "Events are the extension points" |
 | 事件可逆 | 注册自动跟踪 scope | Cordis 的 reversible effect |
+| 洋葱模型 | 逆序包装 handler | Koa 中间件 / Cordis waterfall |
 
 ---
 
-## 10. 下一章预告
+## 12. 下一章预告
 
 **第 4 章：Session Log**——dsh 的"真相源"。实现 append-only 事件日志：session 事件 append 到 log，`deriveMessages()` 从 log 投影出模型可见的消息历史。"Model-visible means logged"——任何到达模型的东西都必须从 log 可重建。fork/resume/回放都从这条流派生。

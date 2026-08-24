@@ -6,7 +6,9 @@
 
 ---
 
-## 1. 为什么需要 Profile/Bundle
+## 1. 设计动机：为什么需要 Profile/Bundle
+
+### 1.1 前 8 章的痛点
 
 前 8 章每次 boot 都手动列插件：
 
@@ -19,12 +21,36 @@ await host.boot([
 ])
 ```
 
-问题：
+三个问题：
+
 1. **换环境要改代码**——dev 用 mock LLM，prod 用真实 DeepSeek，要 if/else
 2. **配置散落**——maxSteps、model、apiKey 散在各处，没有统一管理
 3. **无法覆盖**——想临时把 maxSteps 改成 3（CLI 参数），要改源码
 
-Profile/Bundle 解决这三个问题：**声明式配置 + 分层覆盖 + 一行换环境**。
+### 1.2 心智模型：分层配置
+
+你熟悉 Python 的分层配置：
+
+```python
+# Flask 的配置叠加
+app.config.from_object('config.DefaultConfig')   # 基础
+app.config.from_envvar('APP_CONFIG_FILE')         # 环境变量指向的文件
+app.config['DEBUG'] = True                        # CLI/代码覆盖
+```
+
+dsh 的 Profile/Bundle 是同样的思路：
+
+```
+base profile（基础插件 + 默认配置）
+  ↓ 叠加
+dev/prod profile（环境特定插件 + 配置）
+  ↓ 叠加
+bundle overrides（CLI 参数 / 临时覆盖）
+  ↓
+最终配置
+```
+
+**任何配置行都可被覆盖**——这是 dsh 的承诺。
 
 ---
 
@@ -62,8 +88,6 @@ interface Bundle {
 }
 ```
 
-Bundle 决定**用哪些 profile、按什么顺序叠加、额外覆盖什么**：
-
 ```ts
 // 开发：base + dev
 const devBundle = defineBundle('dev', ['base', 'dev'])
@@ -79,14 +103,25 @@ profiles[0].config → profiles[1].config → ... → bundle.overrides
 低优先级 ────────────────────────────────────────→ 高优先级
 ```
 
-同 key 后覆盖前。这是"任何配置行可被覆盖"的实现：
+**图示：配置叠加过程**
 
-```ts
-resolveConfig(profiles, bundle)
-// = { ...profiles[bundle.profiles[0]].config,
-//     ...profiles[bundle.profiles[1]].config,
-//     ...bundle.overrides }
 ```
+base profile config:
+  { 'agent.maxSteps': 20, 'llm.timeout': 30 }
+
+dev profile config:
+  { 'llm.backend': 'mock', 'agent.maxSteps': 5 }  ← 覆盖 base 的 maxSteps
+
+bundle overrides:
+  { 'agent.maxSteps': 3 }  ← 再覆盖 dev 的
+
+resolveConfig 结果：
+  { 'agent.maxSteps': 3,    ← overrides 胜出
+    'llm.timeout': 30,      ← base 的，没被覆盖
+    'llm.backend': 'mock' } ← dev 的
+```
+
+同 key 后覆盖前。这是"任何配置行可被覆盖"的实现。
 
 ---
 
@@ -191,47 +226,58 @@ const replyProd = await hostProd.ctx.consume(AgentLoopKey).turn('hi')
 | overrides | `argparse` 的 CLI 参数覆盖配置文件 |
 | 拓扑排序 | `graphlib.TopologicalSorter` |
 
-Python 类似模式：
-
-```python
-profiles = {
-    'base': Profile(plugins=[session, tools, agent_loop], config={'agent.max_steps': 20}),
-    'dev': Profile(plugins=[mock_llm], config={'llm.backend': 'mock'}),
-}
-
-bundle = Bundle(profiles=['base', 'dev'], overrides={'agent.max_steps': 3})
-config = resolve_config(profiles, bundle)  # ChainMap 叠加
-plugins = resolve_plugins(profiles, bundle)  # 合并去重
-await boot(host, plugins, config)
-```
-
 ---
 
-## 8. 运行
+## 8. 运行与调试
 
 ```sh
 pnpm --filter @tutorial/mini-dsh test
 ```
 
-关键测试用例（`test/profile.test.ts`，16 个）：
-- **构造**：defineProfile/defineBundle 基本属性 + 默认空值
-- **resolveConfig**：单 profile、多 profile 叠加后覆盖前、overrides 最后覆盖、三层覆盖、未知 profile 抛错
-- **resolvePlugins**：多 profile 合并、同名去重保留第一个、未知 profile 抛错
-- **bootBundle**：config 可从 ctx 读、插件能读 config、core/config 先于其他插件 install
+关键测试用例（16 个）：
+- **resolveConfig**：单 profile、多 profile 叠加后覆盖前、overrides 最后覆盖、三层覆盖
+- **resolvePlugins**：多 profile 合并、同名去重保留第一个
+- **bootBundle**：config 可从 ctx 读、插件能读 config
 - **端到端**：dev vs prod bundle 不同 LLM、CLI overrides 覆盖 profile 配置
 
 ---
 
-## 9. 练习（可选）
+## 9. 常见陷阱与 FAQ
 
-1. **加 sandbox profile**：定义一个 sandbox profile，用只读 FS + 受限工具权限。bootBundle 后验证工具权限生效。
-2. **配置驱动插件**：写一个插件，install 时读 `ConfigKey` 的 `agent.maxSteps`，用它创建 AgentLoop（而非硬编码 20）。体会"配置驱动行为"。
-3. **多 bundle 合并**：写一个 `mergeBundles(b1, b2)` 函数，合并两个 bundle 的 profiles 和 overrides。用于"项目 bundle + 用户 bundle"组合。
-4. **思考**：为什么用扁平 key 而非嵌套对象？（答：深合并有歧义——数组是替换还是拼接？嵌套对象是浅合并还是深合并？扁平 key 逐 key 后覆盖前，无歧义。）
+### Q1: 为什么用扁平 key 而非嵌套对象？
+
+深合并有歧义——数组是替换还是拼接？嵌套对象是浅合并还是深合并？扁平 key 逐 key 后覆盖前，无歧义。且 CLI 友好（`--agent.maxSteps=3` 直接对应一个 key）。
+
+### Q2: 两个 profile 注册了同名插件会怎样？
+
+`resolvePlugins` 去重——**保留第一个**（先列的 profile 里的）。后列的 profile 里的同名插件被丢弃。这让 base profile 的插件不会被 dev profile 意外覆盖。
+
+### Q3: overrides 能覆盖插件列表吗？
+
+不能——overrides 只覆盖 config。插件列表由 profiles 的 plugins 合并决定。如果你想换插件（如 mock LLM → 真实 LLM），用不同 profile，不是 overrides。
+
+### Q4: 拓扑排序对已有测试有影响吗？
+
+没有。已有测试都按正确顺序传插件，拓扑排序后顺序不变。拓扑排序只在顺序不满足依赖时才重排。
+
+### Q5: ConfigKey 什么时候 provide？
+
+`bootBundle` 在 boot 所有插件**之前**先 provide ConfigKey。这样任何插件的 install 里都能 `ctx.consume(ConfigKey)` 读到最终配置。
 
 ---
 
-## 10. 本章学到的 dsh 理念
+## 10. 练习（可选）
+
+1. **加 sandbox profile**：定义一个 sandbox profile，用只读 FS + 受限工具权限。bootBundle 后验证工具权限生效。
+
+2. **配置驱动插件**：写一个插件，install 时读 `ConfigKey` 的 `agent.maxSteps`，用它创建 AgentLoop（而非硬编码 20）。
+
+3. **思考**：为什么用扁平 key 而非嵌套对象？
+   > 答：深合并有歧义——数组是替换还是拼接？嵌套对象是浅合并还是深合并？扁平 key 逐 key 后覆盖前，无歧义。
+
+---
+
+## 11. 本章学到的 dsh 理念
 
 | 理念 | 本章实现 | dsh 对应 |
 |---|---|---|
@@ -240,10 +286,9 @@ pnpm --filter @tutorial/mini-dsh test
 | 声明式环境 | defineProfile/defineBundle | 换 bundle 换环境 |
 | 扁平配置 | dot-notation key | 简单可预测 |
 | 拓扑排序 | host.boot 自动排 | 调用者不用手动排 |
-| 渐进增强 | 第 1 章 boot → 第 9 章拓扑排序 | 不破坏已有能力向前演进 |
 
 ---
 
-## 11. 下一章预告
+## 12. 下一章预告
 
-**第 10 章：整合**——把 1-9 章串成完整 mini-dsh。写一个 `createMiniDsh()` 工厂函数，一行启动完整 agent。加一个 CLI 入口（`npx mini-dsh`），能跑真实对话。写一个端到端集成测试，覆盖完整对话流（用户提问 → LLM → 工具调用 → 结果 → 最终回复）。这是 mini-dsh 的收官章。
+**第 10 章：整合**——把 1-9 章串成完整 mini-dsh。写一个 `createMiniDsh()` 工厂函数，一行启动完整 agent。加一个 CLI 入口，能跑真实对话。

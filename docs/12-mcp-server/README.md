@@ -6,9 +6,39 @@
 
 ---
 
-## 1. MCP 协议
+## 1. 设计动机：为什么需要 MCP
 
-MCP (Model Context Protocol) 是 Anthropic 2024 年发布的开放协议。它定义了 LLM 客户端如何与外部工具服务器通信——**让任何 LLM 都能用你的工具**。
+### 1.1 问题：工具孤岛
+
+你写了一堆好工具（calc、readFile、writeFile...），但只有 mini-dsh 的 agent loop 能用它们。如果你想让 **Claude Desktop**、**Cursor**、或其他 LLM 客户端也能用这些工具——每个客户端都要单独集成，工作量巨大。
+
+### 1.2 MCP：工具的 USB 标准
+
+MCP（Model Context Protocol）是 Anthropic 2024 年发布的开放协议——**工具的 USB 标准**。你的工具实现 MCP 协议，任何支持 MCP 的客户端都能即插即用：
+
+```
+mini-dsh 工具（MCP server）
+    ↑ JSON-RPC over stdio
+    │
+Claude Desktop / Cursor / 任意 MCP 客户端
+```
+
+### 1.3 心智模型
+
+MCP 就像 HTTP 之于 Web——一个标准协议让客户端和服务器解耦。不同的是，MCP 用 **JSON-RPC over stdio**（每行一条 JSON 消息，通过标准输入/输出通信），不需要起 HTTP server。
+
+```
+客户端（Claude Desktop）
+  │
+  ├─ 启动你的 MCP server 进程（npx tsx mcp-cli.ts）
+  ├─ 通过 stdin 发 JSON-RPC 请求
+  ├─ 从 stdout 读 JSON-RPC 响应
+  └─ 调用你的工具
+```
+
+---
+
+## 2. MCP 协议
 
 通信方式：**JSON-RPC over stdio**（每行一条 JSON-RPC 消息）。
 
@@ -21,9 +51,7 @@ MCP (Model Context Protocol) 是 Anthropic 2024 年发布的开放协议。它�
 | `tools/call` | 调用工具 |
 | `notifications/initialized` | 客户端就绪通知 |
 
----
-
-## 2. JSON-RPC 格式
+### JSON-RPC 格式
 
 请求：
 ```json
@@ -45,9 +73,7 @@ MCP (Model Context Protocol) 是 Anthropic 2024 年发布的开放协议。它�
 {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}}
 ```
 
----
-
-## 3. MCP 工具格式
+### MCP 工具格式
 
 `tools/list` 响应：
 ```json
@@ -73,7 +99,9 @@ MCP (Model Context Protocol) 是 Anthropic 2024 年发布的开放协议。它�
 
 ---
 
-## 4. 设计：纯函数 + 薄 I/O
+## 3. 设计：纯函数 + 薄 I/O
+
+这是本章的关键设计决策：
 
 ```
 handleMcpRequest(request, registry)   ← 纯函数，可单测
@@ -87,11 +115,17 @@ createMcpServerPlugin()               ← stdio 薄包装
        └─ readline 每行 → JSON.parse → handleMcpRequest → JSON.stringify → stdout
 ```
 
-`handleMcpRequest` 是**纯函数**——不碰 I/O，直接测。stdio 插件是薄包装——从 stdin 读、往 stdout 写、调纯函数。这样核心逻辑可单测，I/O 隔离。
+**为什么纯函数 + 薄 I/O**：
+
+- `handleMcpRequest` 是**纯函数**——不碰 I/O，直接测（传请求对象，断言响应对象）
+- stdio 插件是**薄包装**——从 stdin 读、往 stdout 写、调纯函数
+- 核心逻辑可单测，I/O 隔离——不需要真的起进程来测协议逻辑
+
+这是"可测试性设计"的体现——把业务逻辑和 I/O 分离。
 
 ---
 
-## 5. 用法
+## 4. 用法
 
 ### 作为 MCP server 启动
 
@@ -120,7 +154,7 @@ await dsh.host.mount(createMcpServerPlugin())
 
 ---
 
-## 6. Python 类比
+## 5. Python 类比
 
 | 本章概念 | Python 类比 |
 |---|---|
@@ -149,19 +183,52 @@ server.run_stdio()
 
 ---
 
-## 7. 运行
+## 6. 运行与调试
 
 ```sh
 pnpm --filter @tutorial/mini-dsh test  # 含 MCP 12 个测试
 ```
 
-关键测试用例（`test/mcp-server.test.ts`，12 个）：
+关键测试用例（12 个）：
 - **initialize**：返回 capabilities + serverInfo
 - **tools/list**：列出工具含 inputSchema、无参数工具默认空 object
-- **tools/call**：调用 calc/echo、工具不存在 → error、schema 验证失败 → error、缺 name → INVALID_PARAMS
+- **tools/call**：调用 calc/echo、工具不存在 → error、schema 验证失败 → error
 - **未知方法**：METHOD_NOT_FOUND
 - **通知**：无 id → null、notifications/initialized 有 id → 空结果
 - **插件构造**：createMcpServerPlugin 返回正确 Plugin 对象
+
+### 调试技巧
+
+**手动测试 MCP**：在终端直接发 JSON-RPC：
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | npx tsx packages/mini-dsh/src/mcp-cli.ts
+```
+
+会看到 tools/list 响应。
+
+---
+
+## 7. 常见陷阱与 FAQ
+
+### Q1: MCP server mount 时会创建 readline，干扰 vitest stdin？
+
+是的！MCP server 插件 mount 时会 `process.stdin` readline，在 vitest 环境下会干扰测试输入。所以测试里**只测 `handleMcpRequest` 纯函数**，不 mount 插件。这是"纯函数 + 薄 I/O"设计的好处——核心逻辑不依赖 I/O。
+
+### Q2: MCP 和 HTTP API（第 11 章）有什么区别？
+
+- HTTP API：起 HTTP server，Python/Web 通过 HTTP 调
+- MCP：通过 stdio 通信，LLM 客户端（Claude Desktop）通过子进程调
+
+两者都是"把 mini-dsh 工具暴露出去"，但面向不同消费者：HTTP 面向应用代码，MCP 面向 LLM 客户端。
+
+### Q3: 一个 mini-dsh 实例能同时挂 HTTP server 和 MCP server 吗？
+
+能。两者是不同插件，可以同时 mount。HTTP server 监听端口，MCP server 监听 stdin/stdout，互不干扰。
+
+### Q4: MCP 的 `inputSchema` 和内部 `ToolSpec.parameters` 一样吗？
+
+结构一样（都是 JSON Schema），但字段名不同：内部叫 `parameters`，MCP 叫 `inputSchema`。格式转换层负责重命名。
 
 ---
 
@@ -179,4 +246,4 @@ pnpm --filter @tutorial/mini-dsh test  # 含 MCP 12 个测试
 
 ## 9. 下一章预告
 
-**第 13 章：极简 Web UI**——React + Vite 聊天界面，调 mini-dsh 的 HTTP API（第 11 章）。流式渲染助手回复，显示工具调用过程。这是 mini-dsh 的"面子"——让用户有可视化界面。
+**第 13 章：极简 Web UI**——单 HTML 文件聊天界面，调 mini-dsh 的 HTTP API（第 11 章）。显示聊天消息 + 事件流 + 工具列表。
