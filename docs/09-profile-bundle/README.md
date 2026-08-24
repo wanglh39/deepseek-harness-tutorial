@@ -610,6 +610,91 @@ visit(A):
 
 ---
 
+## 10.5 补充：设计决策深入
+
+### 为什么 Profile 不支持继承？
+
+dsh 的 Profile 是平面的——不支持 `extends` 关键字。组合通过 Bundle 的 `profiles` 数组实现：
+
+```
+// 不用继承（mini-dsh 的选择）
+const devProfile = defineProfile('dev', [...], { ... })
+const prodProfile = defineProfile('prod', [...], { ... })
+// 组合：bundle 选哪些 profile 叠加
+const bundle = defineBundle('my-env', ['base', 'dev'])
+
+// 对比：继承方式（不用）
+const devProfile = baseProfile.extend({ ... })  // 继承
+```
+
+为什么不用继承？继承是**编译期固定**的，而 Bundle 的组合是**运行时可选**的——同一个 profile 可以被不同 bundle 以不同顺序组合。
+
+### resolveConfig 的 Object.assign 为什么能工作？
+
+```ts
+Object.assign(result, profile.config)  // 浅复制 key-value
+```
+
+`Object.assign` 逐 key 复制——后复制的覆盖先复制的。这正好实现了"后叠的覆盖先叠的"。但它只做浅复制：
+
+```ts
+// 扁平 key（mini-dsh 用的）——Object.assign 完美工作
+{ 'agent.maxSteps': 20 } + { 'agent.maxSteps': 5 } → { 'agent.maxSteps': 5 }
+
+// 嵌套对象（不用的）——Object.assign 有问题
+{ agent: { maxSteps: 20, timeout: 30 } } + { agent: { maxSteps: 5 } }
+→ { agent: { maxSteps: 5 } }  ← timeout 丢了！浅合并！
+```
+
+这正是 mini-dsh 用扁平 key 的原因——Object.assign 的浅合并对扁平 key 就是正确的"逐 key 覆盖"。
+
+### Q7: bundle 的 profiles 顺序写反了会怎样？
+
+```ts
+// 正确：base 在前，dev 在后
+defineBundle('dev', ['base', 'dev'])
+
+// 写反：dev 在前，base 在后
+defineBundle('dev', ['dev', 'base'])
+```
+
+写反后，base 的配置会覆盖 dev 的配置（因为后叠的覆盖先叠的）。这通常不是你想要的——base 应该是基础配置，dev/prod 应该覆盖 base。所以 **base 要写在前面**。
+
+### Q8: 能在运行时换 bundle 吗？
+
+不能直接换——`bootBundle` 是一次性的（boot 后插件已 mount）。要换环境，创建新的 `PluginHost` 再 `bootBundle`：
+
+```ts
+// 换环境 = 换 host
+const hostDev = new PluginHost()
+await bootBundle(hostDev, profiles, devBundle)
+
+// 切到 prod
+hostDev.dispose()  // 清理
+const hostProd = new PluginHost()
+await bootBundle(hostProd, profiles, prodBundle)
+```
+
+dsh 的真实实现支持热重载（unmount 旧插件 + mount 新插件），但 mini-dsh 简化了。
+
+### Q9: Profile 能继承吗？
+
+mini-dsh 的 profile 是"扁平"的——一个 profile 定义一组插件 + 配置。要"继承"，用 bundle 组合多个 profile：
+
+```ts
+defineProfile('base', { plugins: ['core'], config: { ... } })
+defineProfile('extended', { plugins: ['extra'], config: { ... } })
+defineBundle('full', ['base', 'extended'])  // 组合 = "继承"
+```
+
+bundle 的叠加顺序就是"继承链"——后叠的覆盖先叠的。
+
+### Q10: 配置能验证吗？
+
+mini-dsh 不验证配置——`config` 是 `Record<string, unknown>`，任意结构。真实 dsh 用 JSON Schema 验证配置——profile 声明 schema，boot 时验证。mini-dsh 简化了——配置错误会在插件 install 时自然暴露。
+
+---
+
 ## 11. 下一章预告
 
 **第 10 章：整合**——把 1-9 章串成完整 mini-dsh。写一个 `createMiniDsh()` 工厂函数，一行启动完整 agent。加一个 CLI 入口，能跑真实对话。

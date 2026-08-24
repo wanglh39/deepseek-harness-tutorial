@@ -430,6 +430,272 @@ seam 可**运行时替换**。如果 install 时 `const fs = ctx.useSeam(FsSeam)
 
 ---
 
+## 11.5 补充：Seam 设计深入
+
+### Seam vs 依赖注入（DI）
+
+Seam 和传统 DI 都解决"可替换依赖"问题，但有关键区别：
+
+```
+传统 DI（如 Spring、NestJS）：
+  容器在启动时注入依赖，运行时不变
+  @Injectable() class A { constructor(private b: B) {} }
+  // B 在启动时确定，运行时不能换
+
+Seam（dsh 的方式）：
+  运行时可替换——onSeamChange 通知消费者
+  const fs = useSeam(ctx, FsSeam)
+  // fs 的 provider 可以运行时换（如从本地切到远程沙箱）
+```
+
+Seam 支持**运行时热切换**——这是 dsh 沙箱切换的基础。
+
+### Seam vs Interface（接口）
+
+```
+TypeScript Interface：
+  interface Fs { readFile(path: string): Promise<string> }
+  // 只是类型约束，不提供运行时查找、切换、通知
+
+Seam：
+  const FsSeam = defineSeam<Fs>('fs')
+  // 运行时：provideSeam → useSeam → onSeamChange
+  // 有查找（useSeam）、切换（provideSeam 覆盖）、通知（onSeamChange）
+```
+
+Interface 是编译期的类型约束，Seam 是运行时的可替换能力——多了查找、切换、通知三个运行时能力。
+
+### 三角色的职责边界
+
+```
+Definition（定义者）：
+  const FsSeam = defineSeam<Fs>('fs')
+  职责：声明能力接口，不关心谁提供、谁消费
+  
+Provider（提供者）：
+  provideSeam(ctx, FsSeam, realFs)
+  职责：实现接口，注册到 ctx
+  
+Consumer（消费者）：
+  const fs = useSeam(ctx, FsSeam)
+  职责：使用接口，不关心谁提供
+```
+
+**关键约束**：消费者只依赖接口（`Fs`），不依赖具体实现（`RealFs`）。这让提供者可替换。
+
+### onSeamChange 的使用场景
+
+```ts
+// 消费者监听 provider 切换
+useSeam(ctx, FsSeam, (fs, onChange) => {
+  // 用当前 fs 注册工具
+  registerReadFile(ctx, registry, fs)
+
+  onChange((newFs) => {
+    // provider 换了！重新注册工具
+    // 旧的 readFile 闭包了旧 fs，要重新注册
+    unregisterReadFile()
+    registerReadFile(ctx, registry, newFs)
+  })
+})
+```
+
+场景：运行时从本地 FS 切换到远程沙箱 FS——消费者自动重新绑定工具到新 provider。
+
+### provideSeam 的覆盖语义
+
+```ts
+// 第一次 provide
+provideSeam(ctx, FsSeam, localFs)
+useSeam(ctx, FsSeam) === localFs  // ✅
+
+// 第二次 provide（覆盖）
+provideSeam(ctx, FsSeam, remoteFs)
+useSeam(ctx, FsSeam) === remoteFs  // ✅ 覆盖了
+// onSeamChange 触发，通知消费者
+```
+
+后 provide 的覆盖先 provide 的——和 Profile/Bundle 的配置叠加一样，后到的优先。
+
+### Seam 和插件生命周期的关系
+
+```
+插件 A mount → provideSeam(FsSeam, fsA)
+  ↓ onSeamChange
+插件 B（consumer）→ 用 fsA
+
+插件 A unmount → fsA 被撤销
+  ↓ onSeamChange
+插件 B → fsA 不可用，自动降级或报错
+```
+
+Provider 插件卸载时，它的 seam provide 也撤销——消费者收到 onSeamChange 通知。这是"可逆 effect"在 seam 层面的体现。
+
+### Q5: 一个 seam 能有多个 provider 吗？
+
+不能同时有多个——`provideSeam` 覆盖前一个。但可以顺序切换：
+
+```ts
+provideSeam(ctx, FsSeam, fs1)  // fs1 是 provider
+provideSeam(ctx, FsSeam, fs2)  // fs2 覆盖 fs1
+// useSeam 返回 fs2
+```
+
+dsh 的真实实现支持多 provider 优先级（如 fs1 优先，fs1 失败 fallback 到 fs2），mini-dsh 简化为单 provider。
+
+### Q6: useSeam 在 provider 还没 provide 时会怎样？
+
+返回 undefined（或抛错，取决于实现）。mini-dsh 返回 undefined——消费者要处理"能力不可用"的情况。真实 dsh 用 `requires` 声明依赖，保证 provider 先 mount。
+
+### Q7: Seam 和 ServiceKey 有什么区别？
+
+```
+ServiceKey（Ch 01）：
+  ctx.provide(Key, service)  // 直接 provide，无切换通知
+  ctx.consume(Key)           // 直接取
+
+Seam（Ch 05）：
+  provideSeam(ctx, Seam, provider)  // provide + 触发 onSeamChange
+  useSeam(ctx, Seam)                // 取 + 可监听切换
+```
+
+Seam 是 ServiceKey 的增强版——多了切换通知。简单服务用 ServiceKey，可替换能力用 Seam。
+
+### Q8: 为什么 seam 用字符串名而非 Symbol？
+
+```ts
+const FsSeam = defineSeam<Fs>('fs')  // 字符串名 'fs'
+```
+
+字符串名方便调试（日志里看到 'fs' 而非 Symbol）。且 dsh 的 profile/bundle 配置用字符串 key 引用 seam——`'seam:fs'` 对应配置行。Symbol 不能从 JSON 配置引用。
+
+### Q9: Seam 在 dsh 里的真实例子
+
+```
+dsh 的 seam（部分）：
+  ctx.fs    — 文件系统（本地/远程沙箱/内存）
+  ctx.shell — Shell 执行（本地/远程/禁用）
+  ctx.llm   — LLM 后端（DeepSeek/OpenAI/Mock）
+  ctx.pty   — 终端（本地/远程）
+  ctx.lsp   — 语言服务器（本地/远程）
+```
+
+换 `ctx.fs` 的 provider 从本地切到远程沙箱，所有用 `ctx.fs` 的工具自动跟着走——"one swap changes everything"。
+
+### Q10: provideSeam 和 ctx.provide 有什么区别？
+
+`provideSeam` 内部调 `ctx.provide`，但额外触发 `onSeamChange` 通知。这是 Seam 比 ServiceKey 多出的能力——运行时切换通知。
+
+### Q11: Seam 能嵌套吗？
+
+能——一个 seam 的 provider 可以用另一个 seam：
+
+```ts
+// RemoteFs 依赖 NetworkSeam
+provideSeam(ctx, FsSeam, createRemoteFs(useSeam(ctx, NetworkSeam)))
+```
+
+这让 seam 可以组合——换 Network provider 时 RemoteFs 自动适应。
+
+### Q12: 消费者怎么处理 provider 不可用？
+
+mini-dsh 返回 undefined——消费者要检查。真实 dsh 用 `requires` 声明依赖，保证 provider 先 mount，useSeam 不会返回 undefined。
+
+---
+
+## 12.5 Seam 设计哲学与对比
+
+### Seam vs 依赖注入
+
+传统 DI（依赖注入）：
+
+```ts
+// 传统 DI：容器管理依赖图
+class FileTool {
+  constructor(private fs: FileSystem) {}  // 构造时注入
+}
+container.register(FileTool, [FileSystem])  // 声明依赖
+```
+
+Seam：
+
+```ts
+// Seam：运行时通过 context 取
+definePlugin('file-tool', (ctx) => {
+  const fs = useSeam(ctx, FsSeam)  // 运行时取
+  // ...
+})
+```
+
+| 方面 | 传统 DI | Seam |
+|---|---|---|
+| 注入时机 | 构造时（一次性） | 运行时（可切换） |
+| 切换实现 | 重建整个对象图 | `provideSeam` 换 provider |
+| 通知机制 | 无 | `onSeamChange` 自动通知 |
+| 依赖方向 | 容器 → 对象 | 插件 → context → seam |
+
+Seam 的核心优势：**运行时可切换**。传统 DI 构造后不能换实现，Seam 可以——换 FsSeam 的 provider 从本地切到远程，所有用 `useSeam(ctx, FsSeam)` 的插件自动适应。
+
+### Seam vs Interface（面向接口编程）
+
+```ts
+// 面向接口：编译时确定实现
+interface FileSystem { readFile(path: string): Promise<string> }
+class LocalFs implements FileSystem { ... }
+class FileTool {
+  constructor(private fs: FileSystem) {}  // 可以传 LocalFs 或 RemoteFs
+}
+```
+
+Seam 是"面向接口 + 运行时切换 + 通知机制"：
+
+```
+Interface：  编译时多态（传不同实现）
+Seam：      运行时多态（换 provider）+ 自动通知消费者
+```
+
+Seam 比 Interface 多了"运行时切换"和"通知"——这是 dsh "one swap changes everything" 的基础。
+
+### 三角色分离的意义
+
+```
+Service Definition（声明）：
+  不关心谁实现、怎么实现——只定义"接口契约"
+  → 可以有多个 provider（本地、远程、mock）
+
+Service Provider（实现）：
+  不关心谁消费——只实现契约
+  → 可以被多个消费者用（FileTool、GrepTool、LsTool）
+
+Consumer（使用）：
+  不关心谁提供——只用契约
+  → provider 切换时不用改代码
+```
+
+三角色分离 = **关注点分离**。定义者不依赖实现者，消费者不依赖提供者——所有耦合通过 Seam 中介。这让每个角色可以独立变化：
+
+- 加新 provider（如 S3Fs）→ 不改消费者
+- 加新消费者（如 GlobTool）→ 不改 provider
+- 改接口契约 → 所有角色一起改（但这是合理的，契约变了大家都得跟）
+
+### 真实 dsh 的 Seam 例子
+
+```
+FsSeam        — 文件系统（本地 / 远程沙箱 / 内存 mock）
+PtySeam       — 终端（本地 PTY / 远程 PTY / mock）
+LspSeam       — 语言服务器（本地 / 远程）
+FetchSeam     — HTTP 客户端（真实 fetch / mock fetch）
+LlmSeam       — LLM 后端（DeepSeek / OpenAI / mock）
+```
+
+换 `FsSeam` 的 provider 从 `LocalFs` 切到 `RemoteFs`——FileTool、GrepTool、GlobTool 全部自动指向远程文件系统。这就是 dsh 的"沙箱模式"——一个 seam 切换，整个产品变沙箱。
+
+### Seam 的命名约定
+
+mini-dsh 的 seam 用 `XxxSeam` 命名（`FsSeam`、`LlmSeam`），provider 用 `LocalXxx`/`RemoteXxx`/`MockXxx` 命名。这让代码自文档化——看到 `FsSeam` 知道是文件系统能力 seam，看到 `RemoteFs` 知道是远程文件系统实现。
+
+---
+
 ## 13. 下一章预告
 
 **第 6 章：Agent Loop（Turn/Step 对话流）**——把前 5 章攒的能力组装成真正的 agent。一轮对话（turn）= 多个 step，每个 step = 一次模型请求 + 工具调用循环。Session Log 记录全过程，事件总线驱动扩展，seam 提供 LLM 后端。这是 mini-dsh 的"心脏"。

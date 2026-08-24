@@ -415,6 +415,292 @@ this.items.push(d)
 
 ---
 
+## 10.5 补充：可逆 effect 深入
+
+### effect vs onDispose 的区别
+
+```ts
+// onDispose：手动注册清理函数
+ctx.onDispose(() => server.close())
+
+// effect：同步 effect，自动注册清理
+ctx.effect(() => {
+  const interval = setInterval(tick, 1000)
+  return () => clearInterval(interval)  // 返回清理函数
+})
+
+// effectAsync：异步 effect
+await ctx.effectAsync(async () => {
+  const conn = await db.connect()
+  return () => conn.close()  // 返回同步清理
+})
+```
+
+`effect` 是 `onDispose` 的语法糖——把%8更声明式。`onDispose` 需要手动拆"setup"和"cleanup"，`effect` 把它们放在一起：
+
+```ts
+// onDispose 方式（分离）
+const interval = setInterval(tick, 1000)
+ctx.onDispose(() => clearInterval(interval))
+
+// effect 方式（合并）
+ctx.effect(() => {
+  const interval = setInterval(tick, 1000)
+  return () => clearInterval(interval)
+})
+```
+
+`effect` 的好处：setup 和 cleanup 在同一个闭包里，不容易忘记 cleanup。
+
+### 事务性 install 详解
+
+```
+mount(plugin) 的执行：
+
+1. 创建新 scope
+2. 执行 plugin.install(ctx)
+   ├─ 成功 → scope 交给插件，mount 完成
+   └─ 抛错 → scope.dispose()（回滚所有已注册的 effect）
+            → mount 失败，抛出原始错误
+```
+
+为什么要在出错时回滚？因为 install 可能注册了一半的 effect：
+
+```ts
+definePlugin('my-plugin', (ctx) => {
+  ctx.provide(ServiceKey, service)       // ① 注册服务
+  const server = startServer()           // ② 起服务
+  ctx.onDispose(() => server.close())    // ③ 注册清理
+
+  // ④ 如果这里抛错：
+  throw new Error('something went wrong')
+  
+  // ①②③ 已经执行了！不回滚的话：
+  // - 服务注册了但插件没 mount
+  // - server 起了但没人管
+  // - 清理函数注册了但不会被调用
+})
+```
+
+事务性 install 保证：install 抛错时，①②③ 全部回滚——服务撤销、server 关闭、清理函数执行。
+
+### LIFO 回滚顺序
+
+```
+注册顺序：A → B → C
+回滚顺序：C → B → A（LIFO，后进先出）
+
+为什么 LIFO？
+  A 注册了服务
+  B 用 A 的服务起了 server
+  C 用 B 的 server 注册了路由
+
+  回滚要先撤 C（路由）F再撤 B（server）再撤 A（服务）
+  如果先撤 A，B 和 C 还引用 A 的服务 → 崩
+```
+
+LIFO 保证依赖关系正确——后注册的（依赖多的）先回滚。
+
+### effectAsync 的注意事项
+
+```ts
+await ctx.effectAsync(async () => {
+  const conn = await db.connect()  // 异步 setup
+  return () => conn.close()        // 同步 cleanup
+})
+```
+
+- setup 是异步的（`await db.connect()`）
+- cleanup 是同步的（`conn.close()`）
+- 为什么 cleanup 不同步？因为 dispose 是同步的（`scope.dispose()` 不 await）——如果 cleanup 是异步的，dispose 要改成 async，影响整个卸载链。mini-dsh 简化为同步 cleanup。
+
+### 和 Python ExitStack 的对比
+
+```python
+from contextlib import ExitStack
+
+with ExitStack() as stack:
+    conn = stack.enter_context(db.connect())
+    server = stack.enter_context(start_server())
+    # ... 用 conn 和 server
+# 退出 with 时，自动逆序调用 conn.close() 和 server.close()
+```
+
+mini-dsh 的 `DisposableScope` 就是 TypeScript 版的 `ExitStack`：
+- `ctx.onDispose(fn)` ≈ `stack.callback(fn)`
+- `scope.dispose()` ≈ `stack.close()`
+- LIFO 回滚顺序一致
+
+### Q5: effect 的清理函数能是 async 吗？
+
+mini-dsh 不支持——`dispose()` 是同步的。如果清理需要 async（如 `await conn.close()`），用 `effectAsync` 的返回值不行——因为 dispose 不 await。
+
+解决方案：在清理函数里启动一个"fire-and-forget"的 async：
+```ts
+ctx.onDispose(() => { void conn.close() })  // 不 await，fire-and-forget
+```
+
+但这不保证清理完成——真实 dsh 有 `disposeAsync`，mini-dsh 简化了。
+
+### Q6: 多次调 dispose 会怎样？
+
+第二次调 `scope.dispose()` 是 no-op——`disposed` 标志为 true，直接返回。这防止重复清理。
+
+### Q7: onDispose 注册的函数能抛错吗？
+
+能，但会中断后续清理。mini-dsh 不 catch dispose 里的错误——如果一个 dispose 抛错，后面的不会执行。真实 dsh 用 try/catch 包每个 dispose，保证全部执行。
+
+### Q8: effect 和 onDispose 能在 dispose 后再调吗？
+
+不能——`disposed` 后调 `onDispose` 会被忽略（或抛错，取决于实现）。scope 已关闭，不能再注册。这类似 Python `ExitStack.close()` 后不能再 `enter_context`。
+
+### Q9: effect 和 RAII 的关系？
+
+RAII（Resource Acquisition Is Initialization）是 C++ 的资源管理模式——构造即获取，析构即释放。mini-dsh 的 effect 是 RAII 的 TypeScript 版：
+
+```
+C++ RAII:
+  { ifstream file("path"); ... }  // 构造=打开，析构=关闭
+
+TS effect:
+  ctx.effect(() => { const f = open(); return () => close(f) })  // setup=打开，cleanup=关闭
+```
+
+### Q10: 为什么不用 try/finally？
+
+try/finally 只在同步代码块内有效——插件 mount 后长期运行，不能包在 try 里。且不支持组合多个 effect、不支持逆序回滚。DisposableScope 解决了这些。
+
+### Q11: effectAsync 的 setup 失败会怎样？
+
+`db.connect()` 抛错 → effectAsync 抛错 → mount catch → scope.dispose() 回滚已注册的 effect → mount 失败。setup 失败等同于 install 失败——事务性保证。
+
+### Q12: 多个 scope 能嵌套吗？
+
+能——`ctx.mount(child)` 创建子 scope，子 scope 的 dispose 先于父 scope。这是插件树（第 1 章）的体现——子插件先卸载，父插件后卸载。
+
+### Q13: effect 注册的清理函数会被调用几次？
+
+恰好一次——`scope.dispose()` 时调一次。`disposed` 标志保证不重复调用。
+
+---
+
+## 11.5 可逆 effect 的设计哲学
+
+### 为什么不用 GC 管理资源？
+
+JavaScript 有 GC（垃圾回收），为什么还要手动 dispose？
+
+```
+GC 管内存：    let obj = { ... }  → 不用后 GC 自动回收内存
+GC 不管资源：  openFile() → 文件描述符不会自动关闭
+              setInterval() → 定时器不会自动停止
+              connectDB() → 连接不会自动断开
+```
+
+GC 只管"内存回收"，不管"资源释放"。文件描述符、网络连接、定时器、事件监听——这些是**外部资源**，GC 不知道怎么释放。必须手动调 close/stop/disconnect。
+
+Disposable 模式就是"手动释放的自动化框架"——你告诉框架怎么释放（undo），框架在合适的时机（unmount/回滚）自动调。
+
+### 为什么逆序释放？
+
+逆序（LIFO）保证**依赖方先释放**：
+
+```
+注册顺序：A → B(A) → C(B)    // C 依赖 B，B 依赖 A
+释放顺序：C → B → A           // 先释放 C，它还持有有效的 B 和 A
+                                // 再释放 B，它还持有有效的 A
+                                // 最后释放 A
+```
+
+如果正序释放 A → B → C：释放 A 时 B 和 C 还引用 A → use-after-free。这和 C++ 的析构顺序一致——成员变量按声明逆序析构。
+
+### effect vs React useEffect
+
+React 的 `useEffect` 也是"setup + cleanup"模式：
+
+```tsx
+// React
+useEffect(() => {
+  const timer = setInterval(tick, 1000)
+  return () => clearInterval(timer)  // cleanup
+}, [])
+```
+
+```ts
+// mini-dsh
+ctx.effect(() => {
+  const timer = setInterval(tick, 1000)
+  return () => clearInterval(timer)  // undo
+})
+```
+
+| 方面 | React useEffect | mini-dsh effect |
+|---|---|---|
+| 触发时机 | 依赖数组变化时 | 插件 unmount 时 |
+| 多次执行 | 依赖变了重新 setup | 只 setup 一次 |
+| 事务性 | 无 | 有（install 失败全部回滚） |
+| 逆序 | 是 | 是 |
+
+同一个模式，不同生命周期——React effect 是"渲染生命周期"的可逆 effect，mini-dsh effect 是"插件生命周期"的可逆 effect。
+
+### 事务性 vs try/finally
+
+```ts
+// try/finally：手动管理，每个资源都要包
+const timer = setInterval(tick, 1000)
+try { doSomething() } finally { clearInterval(timer) }
+
+// effect：框架管理，自动逆序、自动回滚
+ctx.effect(() => {
+  const timer = setInterval(tick, 1000)
+  return () => clearInterval(timer)
+})
+doSomething()  // 抛错时 mount catch 自动 dispose scope
+```
+
+try/finally 的问题：每个资源都要手动包、多个资源的顺序要自己管、嵌套缩进深。effect 的优势：框架自动逆序 dispose、多个 effect 自动组合、事务性自动回滚。
+
+### 从 Disposable 到 AsyncDisposable
+
+mini-dsh 的 `Disposable.dispose(): void` 是同步的。真实场景中有些清理需要异步（如 `await conn.close()`）。ES2025 提案有 `Symbol.asyncDispose`，类似 Python 的 `__aexit__`。mini-dsh 简化为同步 dispose——大多数清理（删引用、清监听、clearInterval）是同步的，够用。
+
+### effect 在 mini-dsh 各章的实际使用
+
+| 章 | 用法 | effect 做了什么 |
+|---|---|---|
+| 03 类型化事件 | `bus.on(...)` → `ctx.onDispose(off)` | 事件监听器随插件卸载自动移除 |
+| 05 Seam | `provideSeam` → `ctx.onDispose(撤销)` | provider 切换时自动清理旧 provider |
+| 08 LLM 适配器 | `setInterval(heartbeat)` → `ctx.effect(...)` | 心跳定时器随插件卸载自动清除 |
+| 11 HTTP server | `server.listen()` → `ctx.effect(...)` | HTTP server 随插件卸载自动关闭 |
+
+每一章都在用 effect——它是 mini-dsh 的"通用资源管理工具"。掌握了 effect，你就掌握了 dsh 管理副作用的统一方式。
+
+### 事务性的边界
+
+事务性保证的是 **install 期间的 effect 回滚**。但 install 成功后的运行期间，effect 产生的副作用不受事务保护——它们在 unmount 时才 dispose。这是设计如此：install 是"原子操作"（要么全成功要么全回滚），运行是"长期操作"（副作用持续到 unmount）。
+
+### DisposableScope 的内存模型
+
+```
+DisposableScope:
+  items: Disposable[]     ← 数组，跟踪所有已注册的 Disposable
+  _disposed: boolean      ← 是否已 dispose
+
+add(d):
+  if _disposed → d.dispose() 立即清理（防泄漏）
+  else → items.push(d)
+
+dispose():
+  if _disposed → return（幂等）
+  _disposed = true
+  for i from items.length-1 to 0:  ← 逆序
+    items[i].dispose()
+```
+
+items 数组是"回滚栈"——push 是注册，逆序 pop+dispose 是回滚。`_disposed` 标志保证幂等——多次调 dispose 不会重复清理。
+
+---
+
 ## 12. 下一章预告
 
 **第 3 章：类型化事件**——把 Part 0 的 `EventBus` 整合进 mini-dsh 的 Context。实现 dsh 的三种事件域：**Session 事件（持久）**、**Agent 事件（实时）**、**waterfall 事件（须调 next 委托）**。事件注册也是可逆 effect，自动跟踪到 scope。

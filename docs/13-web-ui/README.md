@@ -365,6 +365,180 @@ Web UI 启动时调 `/health` 检查。如果连不上，显示"未连接"提示
 
 ---
 
+## 7.5 补充：Web UI 深入
+
+### 前后端通信详解
+
+```
+Web UI（浏览器）                    mini-dsh HTTP server
+──────────────                    ─────────────────────
+页面加载
+  │
+  ├─ checkHealth()
+  │   fetch GET /health
+  │   → { ok: true }
+  │   → 显示"已连接"绿色
+  │
+  ├─ 用户输入"算 1+1"
+  │   fetch POST /chat/log
+  │   { message: "算 1+1" }
+  │   │
+  │   │  server 端：
+  │   │  AgentLoop.turn("算 1+1")
+  │   │  → Step 1: LLM → calc(1+1) → 2
+  │   │  → Step 2: LLM → "1+1=2"
+  │   │  → SessionLog.events
+  │   │
+  │   ← { reply: "1+1=2", events: [...] }
+  │   → 显示助手消息 + 事件流
+  │
+  └─ 点击"工具"
+      fetch GET /tools
+      → { tools: [{ name: 'calc', ... }, ...] }
+      → 显示工具面板
+```
+
+### 消息渲染逻辑
+
+```js
+function addMsg(role, text, extra = '') {
+  const div = document.createElement('div')
+  div.className = `msg ${role}`           // CSS 类：msg user/assistant/tool/error
+  const labels = { user: '你', assistant: '助手', tool: '工具', error: '错误' }
+  div.innerHTML = `<div class="label">${labels[role]}</div>${text}${extra}`
+  chat.appendChild(div)
+  chat.scrollTop = chat.scrollHeight       // 自动滚到底部
+  return div
+}
+```
+
+- `role` 决定 CSS 样式——user 右对齐蓝色、assistant 左对齐深蓝、tool 绿色虚线、error 红色
+- `chat.scrollTop = chat.scrollHeight`——新消息后自动滚动到底部，像微信
+- `extra`——事件流 HTML，只对 assistant 消息有
+
+### 事件流格式化详解
+
+```js
+function formatEvents(events) {
+  if (!events.length) return ''
+  const lines = events.map(e => `<span>[${e.id}]</span> ${e.type}`).join('<br>')
+  return `<div class="event">${lines}</div>`
+}
+```
+
+渲染效果：
+```
+助手: 1+1=2
+───────────────────────
+[0] turn/start
+[1] user/message
+[2] step/start
+[3] tool/call
+[4] tool/result
+[5] assistant/message
+[6] step/end
+[7] turn/end
+```
+
+`[id]` 用红色 `<span>` 高亮，`type` 用灰色——视觉区分 id 和类型。
+
+### XSS 防护详解
+
+```js
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+}
+```
+
+转换表：
+```
+& → &amp;   （必须先转，否则 &lt; 会被二次转义）
+< → &lt;
+> → &gt;
+```
+
+为什么不用 `textContent`？因为需要插入结构化 HTML（事件流的 `<span>` 和 `<br>`）。所以用 `innerHTML + escapeHtml`——用户文本转义，结构化 HTML 不转义。
+
+```js
+// 用户文本转义
+addMsg('user', escapeHtml(message))
+
+// 事件流的结构化 HTML 不转义（但事件内容是内部数据，不是用户输入）
+const eventSummary = formatEvents(data.events || [])
+addMsg('assistant', escapeHtml(data.reply), eventSummary)
+```
+
+### CSS 暗色主题设计
+
+```css
+:root {
+  --bg: #1a1a2e;        /* 深蓝黑背景 */
+  --card: #16213e;      /* 卡片背景 */
+  --border: #0f3460;    /* 边框 */
+  --text: #e0e0e0;      /* 浅灰文字 */
+  --accent: #e94560;    /* 红色强调 */
+  --success: #4ecca3;   /* 绿色成功 */
+}
+```
+
+配色方案：
+- 背景 `#1a1a2e`——深蓝黑，护眼
+- 用户消息 `#0f3460`——深蓝，和背景区分
+- 助手消息 `#16213e`——比背景稍亮，有边框
+- 强调色 `#e94560`——红色，用于标题和按钮
+- 成功色 `#4ecca3`——绿色，用于工具和连接状态
+
+### fetch 错误处理
+
+```js
+try {
+  const resp = await fetch(`${API}/chat/log`, { ... })
+  const data = await resp.json()
+  if (data.error) {
+    addMsg('error', escapeHtml(data.error))   // server 返回的错误
+    return
+  }
+  addMsg('assistant', escapeHtml(data.reply), eventSummary)
+} catch (err) {
+  addMsg('error', `请求失败: ${err.message}`)   // 网络错误
+} finally {
+  sendBtn.disabled = false
+  input.focus()
+}
+```
+
+两层错误处理：
+1. `data.error`——server 返回了 HTTP 200 但 body 里有 error 字段（如 LLM API 错误）
+2. `catch`——fetch 本身失败（如 server 没启动、网络断了）
+
+### Q7: 为什么 API 地址要自动检测？
+
+```js
+const API = window.location.origin.includes('file') ? 'http://localhost:3000' : ''
+```
+
+- `file://` 协议（双击打开 HTML）——API 指向 localhost:3000
+- `http://` 协议（用 http-server 托管）——API 用同源（空字符串）
+
+这让 Web UI 两种打开方式都能工作——双击打开或托管打开。
+
+### Q8: 能同时打开多个 Web UI 吗？
+
+能——每个浏览器标签是独立的前端，都调同一个 HTTP server。但 mini-dsh 的 SessionLog 是共享的——多个标签的消息会交错 append。mini-dsh 简化为单用户，真实 dsh 每 session 独立 log。
+
+### Q9: Web UI 支持流式显示吗？
+
+不支持——`fetch('/chat/log')` 等完整响应才返回。要流式显示（逐字出现），需要：
+1. 后端加 SSE 流式端点
+2. 前端用 `EventSource` 或 `fetch + ReadableStream` 消费
+3. 逐 chunk 更新 DOM
+
+mini-dsh 简化为非流式——等完整回复再显示。
+
+---
+
 ## 8. 本章学到的 dsh 理念
 
 | 理念 | 本章实现 | dsh 对应 |
@@ -374,6 +548,103 @@ Web UI 启动时调 `/health` 检查。如果连不上，显示"未连接"提示
 | 事件流可视化 | 显示 turn/step/tool 事件 | dsh 的 transcript UI |
 | 分离前后端 | Web UI 不知道 mini-dsh 内部 | 前后端解耦 |
 | 安全默认 | escapeHtml 防 XSS | 生产级安全默认值 |
+
+---
+
+## 8.5 补充：Web UI 进阶
+
+### 消息历史持久化
+
+当前消息只存在 DOM 里——刷新就丢。要持久化：
+
+```js
+// 保存到 localStorage
+function saveHistory() {
+  localStorage.setItem('chat-history', JSON.stringify(messages))
+}
+
+// 加载时恢复
+function loadHistory() {
+  const saved = localStorage.getItem('chat-history')
+  if (saved) {
+    JSON.parse(saved).forEach(m => addMsg(m.role, m.text, m.extra))
+  }
+}
+```
+
+或后端加 `/history` 端点，从 SessionLog 恢复。
+
+### 重新生成按钮
+
+```js
+function regenerate() {
+  // 删除最后一条助手消息
+  chat.removeChild(chat.lastElementChild)
+  // 取上一条用户消息重新发送
+  const msgs = [...chat.children]
+  const lastUser = msgs.reverse().find(m => m.classList.contains('user'))
+  send(lastUser.textContent.replace('你', '').trim())
+}
+```
+
+注意：后端 SessionLog 已记录了——重新发会让 log 有重复。要真正"重新生成"需要后端 fork + rewind。
+
+### 流式显示
+
+当前 `fetch('/chat/log')` 等完整响应。要逐字显示：
+
+```js
+const resp = await fetch(`${API}/chat/stream`, { ... })
+const reader = resp.body.getReader()
+while (true) {
+  const { done, value } = await reader.read()
+  if (done) break
+  appendToCurrentMessage(new TextDecoder().decode(value))  // 逐 chunk 追加
+}
+```
+
+需要后端加 SSE 流式端点。mini-dsh 简化为非流式。
+
+### 显示工具参数 schema
+
+当前工具面板只显示 name + description。要显示完整 schema：
+
+```js
+list.innerHTML = data.tools.map(t => `
+  <div class="tool-item">
+    ${t.name}<br>
+    <span class="desc">${t.description}</span>
+    <pre class="schema">${JSON.stringify(t.parameters, null, 2)}</pre>
+  </div>
+`).join('')
+```
+
+### Q10: Web UI 的消息历史存在哪？
+
+只存在浏览器 DOM 里——刷新页面就丢了。要保存可用 `localStorage` 或后端 `/history` 端点。
+
+### Q11: 能同时打开多个 Web UI 吗？
+
+能——每个标签独立前端，都调同一个 HTTP server。但 SessionLog 共享——多标签的消息会交错。mini-dsh 简化为单用户。
+
+### Q12: Web UI 支持流式显示吗？
+
+不支持——等完整响应才显示。要流式需要后端 SSE + 前端 ReadableStream 消费。
+
+### Q13: 为什么不用 React/Vue？
+
+教学项目追求零依赖、单文件。React/Vue 需要 build 工具链（webpack/vite）、node_modules、JSX 编译。单 HTML 文件用原生 JS + CDN 库（marked.js、highlight.js），打开即用——学习门槛最低。
+
+### Q14: Web UI 怎么调试？
+
+用浏览器开发者工具（F12）：
+- **Network 面板**：看 `/session/:id/turn` 请求和响应
+- **Console**：看 JS 错误和 `console.log` 输出
+- **Elements**：检查 DOM 结构和 CSS
+
+### Q15: 能加认证吗？
+
+能——在 HTTP server 插件里加 auth 中间件，检查请求 header 的 token。Web UI 在请求时加 `Authorization: Bearer ...` header。mini-dsh 简化了——本地教学不需要认证。
 
 ---
 
@@ -401,3 +672,30 @@ mini-dsh 的完整旅程到此结束。你从零开始，用 TypeScript 渐进�
 - **Profile/Bundle**——分层配置，任何配置行可被覆盖
 
 这些理念不只适用于 dsh——它们是**构建可扩展系统的通用模式**。理解了它们，你去看任何插件化框架（VS Code、Cordis、Turborepo...）都会觉得似曾相识。
+
+### Web UI 的设计取舍
+
+| 取舍 | mini-dsh 的选择 | 理由 |
+|---|---|---|
+| 框架 | 零框架 + 原生 JS | 教学项目，打开即用 |
+| 构建 | 无构建步骤 | 单 HTML 文件，不需要 webpack/vite |
+| 依赖 | CDN 引入 marked.js + highlight.js | 避免 node_modules |
+| 样式 | 内联 CSS | 单文件，不需要 CSS 文件 |
+| 状态 | 全局变量 | 简单粗暴，教学够用 |
+| 通信 | fetch + JSON | 和 HTTP API 一致 |
+
+真实 dsh 的 Web UI 用 React + 流式 SSE + 虚拟滚动——但教学项目的目标是"最小可工作"，单文件原生 JS 足够。
+
+### 从 mini-dsh Web UI 到真实产品
+
+```
+mini-dsh Web UI（本章）     → 单文件，教学用
+  + React/Vue              → 组件化，可维护
+  + SSE 流式               → 实时显示模型输出
+  + Markdown 渲染 + 代码高亮 → 更好的阅读体验
+  + 多 session 管理         → 多轮对话切换
+  + 认证 + 权限             → 生产级安全
+  = 真实 dsh Web UI
+```
+
+每一步增强都是独立的——这就是"渐进式"的力量。

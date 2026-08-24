@@ -486,6 +486,223 @@ O(n)，n 是事件数。如果对话很长，每次发请求都遍历一遍有�
 
 ---
 
+## 9.5 补充：事件溯源深入
+
+### 事件溯源 vs 状态存储
+
+传统方式存"当前状态"，事件溯源存"导致状态的事件"：
+
+```
+状态存储（传统）：
+  当前对话 = [user: "hi", assistant: "你好！", user: "算 1+1", assistant: "2"]
+  问题：修改历史？不知道之前发生了什么。工具调用细节丢了。
+
+事件溯源（mini-dsh）：
+  事件流 = [
+    { id: 0, type: 'turn/start' },
+    { id: 1, type: 'user/message', data: { content: 'hi' } },
+    { id: 2, type: 'step/start' },
+    { id: 3, type: 'assistant/message', data: { content: '你好！' } },
+    { id: 4, type: 'turn/end' },
+    { id: 5, type: 'turn/start' },
+    { id: 6, type: 'user/message', data: { content: '算 1+1' } },
+    { id: 7, type: 'step/start' },
+    { id: 8, type: 'tool/call', data: { name: 'calc', args: { expr: '1+1' } } },
+    { id: 9, type: 'tool/result', data: { content: '2' } },
+    { id: 10, type: 'assistant/message', data: { content: '2' } },
+    { id: 11, type: 'turn/end' },
+  ]
+  
+  当前对话 = deriveMessages(事件流)  // 从事件投影
+```
+
+事件流保留了**完整历史**——包括 turn/step 边界、工具调用细节、时序关系。`deriveMessages` 是一个投影函数，从事件流计算出模型需要的消息数组。
+
+### 为什么不直接存消息数组？
+
+```
+消息数组：
+  [{ role: 'user', content: '算 1+1' },
+   { role: 'assistant', content: '', toolCalls: [{ name: 'calc', ... }] },
+   { role: 'tool', content: '2' },
+   { role: 'assistant', content: '2' }]
+
+问题：
+  - 丢了 turn/step 边界（不知道哪条消息属于哪个 step）
+  - 丢了时序（不知道工具调用和结果之间的因果关系）
+  - 修改历史会破坏不变量（"model-visible means logged"）
+  - 无法 fork（要复制整个数组）
+```
+
+事件流解决了这些问题——每个事件有 id、type、data，时序由 id 保证，fork 只记 boundary 不复制数据。
+
+### deriveMessages 的投影规则
+
+```ts
+function deriveMessages(events: SessionEvent[]): ModelMessage[] {
+  const messages: ModelMessage[] = []
+  for (const e of events) {
+    switch (e.type) {
+      case 'user/message':
+        messages.push({ role: 'user', content: e.data.content })
+        break
+      case 'assistant/message':
+        messages.push({ role: 'assistant', content: e.data.content, toolCalls: e.data.toolCalls })
+        break
+      case 'tool/result':
+        messages.push({ role: 'tool', toolCallId: e.data.toolCallId, content: e.data.content })
+        break
+      // turn/start, turn/end, step/start, step/end, tool/call 不直接投影成消息
+      // 但它们记录了时序和因果关系
+    }
+  }
+  return messages
+}
+```
+
+- `user/message` → `{ role: 'user', content }`
+- `assistant/message` → `{ role: 'assistant', content, toolCalls }`
+- `tool/result` → `{ role: 'tool', toolCallId, content }`
+- `turn/start`、`step/start` 等不直接投影——它们是"元事件"，记录结构但不出现在消息数组里
+
+### fork 的使用场景
+
+```
+主 session：
+  [0] turn/start
+  [1] user/message "算 1+1"
+  [2] step/start
+  [3] tool/call calc
+  [4] tool/result 2
+  [5] assistant/message "2"
+  [6] turn/end
+
+fork(boundary=6)：
+  子 session 继承 [0-5]，从 [6] 开始独立
+  子C可以继续对话，不影响主 session
+
+  主 session：[0-6] + [7] user/message-2 "算 2+3" ...
+  子 session：[0-5] + [6'] user-2 "翻译上一句" ...
+```
+
+fork 用于"分叉探索"——比如用户想从某个点重试不同的问题，不污染原始对话。
+
+### Q6: SessionLog 有容量限制吗？
+
+mini-dsh 没有——事件无限增长。真实 dsh 有 `maxEvents` 配置，超过时自动 fork 归档。教学项目简化了。
+
+### Q7: 事件的 id 是连续的吗？
+
+是的——`this.nextId++` 保证连续递增。这让 fork 的 boundary 可以用数字索引而非时间戳。如果未来要支持分布式，可以用 UUID + Lamport 时钟。
+
+### Q8: deriveMessages 每次都从头遍历，性能怎样？
+
+O(n) 遍历，n 是事件数。对于教学项目够用。真实 dsh 有缓存——只在新事件时增量更新 messages。但缓存要处理 fork（fork 后缓存失效），增加了复杂度。mini-dsh 简化为每次从头算——简单正确。
+
+### Q9: 能从 SessionLog 恢复中断的对话吗？
+
+能——因为事件流是完整的。中断后重启，读事件流，`deriveMessages` 得到当前消息，继续 `agentLoop.run()`。这是事件溯源的另一个好处——天然支持恢复。mini-dsh 没实现持久化（事件在内存），但架构上已经支持。
+
+### Q10: SessionLog 和数据库 WAL 有什么关系？
+
+WAL（Write-Ahead Log）是数据库的技术——先写日志再改数据。SessionLog 是 WAL 的 agent 版——先 append 事件再投影消息。两者都是"日志是真相源"的事件溯源模式。
+
+### Q11: 事件能删除或修改吗？
+
+不能——append-only 是核心约束。要"修改"历史，fork 后在新 session 里追加修正事件。这保证了"model-visible means logged"——一旦模型看到的东西就永远在 log 里。
+
+### Q12: SessionLog 占多少内存？
+
+每个事件是一个对象（`{ id, type, data }`），约 100-200 字节。1000 个事件约 200KB——对教学项目微不足道。真实 dsh 有 `maxEvents` 配置，超过时归档。
+
+### Q13: fork 后的子 session 和主 session 共享事件吗？
+
+mini-dsh 的 fork 是浅复制——子 session 继承主 session 的事件快照，之后独立 append。不共享引用——修改一方不影响另一方。真实 dsh 用 COW（Copy-On-Write）共享前缀，更省内存。
+
+---
+
+## 10.5 事件溯源深入
+
+### SessionLog 的三个视角
+
+```
+视角 1：事件流（append-only log）
+  [event1, event2, event3, ...]
+  → 这是"真相源"——所有其他视角从这里投影
+
+视角 2：消息历史（deriveMessages）
+  从事件流投影出 [{role: 'user', content: ...}, {role: 'assistant', ...}, ...]
+  → 这是"模型看到的"
+
+视角 3：当前状态（deriveMessages 的结果）
+  消息历史的最后一条 = 当前对话状态
+  → 这是"调用方拿到的"
+```
+
+一个 log，三个视角——事件流是基础，消息历史是投影，当前状态是投影的末尾。
+
+### 为什么 append-only？
+
+```
+可变 log（允许修改/删除）：
+  - 可以"撤回"消息 → 但模型可能已经看到了 → 不一致
+  - 可以"修改"历史 → 但 fork/回放会得到不同结果 → 不可重现
+  - 并发安全难保证 → 多个 fork 可能同时改
+
+append-only log：
+  - 不能撤回 → 一旦模型看到，永远在 log 里 → 一致性
+  - 不能修改 → fork/回放结果确定 → 可重现
+  - 并发安全 → 只 append，不修改 → 无锁
+```
+
+append-only 是事件溯源的核心约束——它牺牲了"修改历史"的能力，换来了"一致性、可重现、并发安全"。
+
+### fork 的语义
+
+```
+主 session: [e1, e2, e3]
+                    ↓ fork
+子 session A: [e1, e2, e3] → append e4a → [e1, e2, e3, e4a]
+子 session B: [e1, e2, e3] → append e4b → [e1, e2, e3, e4b]
+
+主 session 继续: [e1, e2, e3] → append e4 → [e1, e2, e3, e4]
+```
+
+fork 是"分叉"——从某个时间点复制事件快照，之后各自独立 append。三条 session 共享前缀 `[e1, e2, e3]`，之后各自不同。这是 Git 分支的 agent 版——`fork` ≈ `git branch`。
+
+### deriveMessages 的投影规则
+
+```
+session/user        → { role: 'user', content: data.content }
+session/assistant   → { role: 'assistant', content: data.content, tool_calls: ... }
+session/tool_result → { role: 'tool', tool_call_id: ..., content: data.content }
+agent/*             → 跳过（agent 事件不进模型可见消息）
+```
+
+只有 `session/*` 事件投影成消息——`agent/*` 事件是内部扩展事件，模型不该看到。这是"Model-visible means logged"的精确含义：**log 里有所有事件，但只有 session 事件投影成模型可见消息**。
+
+### SessionLog 的内存布局
+
+```
+SessionLog:
+  events: SessionEvent[]          ← append-only 数组
+  sessionId: string               ← session 标识
+  parentEvents?: SessionEvent[]   ← fork 时的父事件快照
+
+append(event):
+  events.push(event)              ← 只追加，不修改
+
+fork():
+  return new SessionLog(
+    sessionId: newId,
+    parentEvents: [...events]     ← 浅复制快照
+  )
+```
+
+`events` 是核心——一个数组，只 append 不修改。`fork` 复制快照——子 session 独立 append，不影响父。这个简单的数据结构实现了事件溯源、fork、回放三大能力。
+
+---
+
 ## 11. 下一章预告
 
 **第 5 章：Capability Seam**——dsh 的"可替换能力"抽象。每个 seam 有三角色：**Service Definition**（声明接口）、**Service Provider**（实现）、**Consumer**（使用）。换一个 provider 改变整个产品——比如把文件系统指向远程沙箱，Bash/PTY/LSP 都跟着走。实现 `defineSeam` / `provideSeam` / `useSeam`。

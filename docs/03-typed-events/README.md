@@ -443,6 +443,262 @@ dsh 里由 bundle 层叠顺序决定——后层覆盖先层，所以后层的 h
 
 ---
 
+## 11.5 补充：事件总线深入
+
+### Serial vs Waterfall 对比
+
+```
+SerialBus（广播）：
+  多个监听器各自独立执行，互不影响
+  用于：日志、通知、telemetry
+  
+  ctx.on('turn/end', (p) => log.write(p))
+  ctx.on('turn/end', (p) => metrics.record(p))
+  // 两个监听器都执行，互不影响
+
+WaterfallBus（洋葱）：
+  多个监听器链式执行，前一个的 next 调用才到后一个
+  用于：拦截、修改、短路
+  
+  ctx.onWaterfall('agent/request', (p, next) => {
+    if (isBlocked(p)) return { content: '被拦截' }  // 短路
+    return next(p)  // 放行到下一层
+  })
+```
+
+### 为什么有两种总线？
+
+不同场景需要不同语义：
+
+| 场景 | 用哪种 | 原因 |
+|---|---|---|
+| 记日志 | Serial | 日志不影响业务，独立执行 |
+| 计指标 | Serial | 指标不影响业务 |
+| 拦截请求 | Waterfall | 拦截器要能短路（不调 next） |
+| 修改参数 | Waterfall | 修改后传给下一层 |
+| 缓存 | Waterfall | 命中缓存直接返回，不调 next |
+| 限流 | Waterfall | 超限直接返回错误 |
+
+### 洋葱模型的执行顺序详解
+
+```
+注册顺序：A → B → C（A 先注册）
+
+dispatch 时执行顺序：C → B → A → handler → A → B → C
+（最外层是最后注册的）
+
+  C.before → B.before → A.before → handler → A.after → B.after → C.after
+
+为什么逆序？后注册的"包裹"先注册的——像洋葱皮，后包的在外层。
+```
+
+```ts
+// 注册顺序
+ctx.onWaterfall('test', (p, next) => { console.log('A before'); const r = next(p); console.log('A after'); return r })
+ctx.onWaterfall('test', (p, next) => { console.log('B before'); const r = next(p); console.log('B after'); return r })
+ctx.onWaterfall('test', (p, next) => { console.log('C before'); const r = next(p); console.log('C after'); return r })
+
+// dispatch
+ctx.emitWaterfall('test', {}, () => { console.log('handler'); return null })
+
+// 输出：
+// C before
+// B before
+// A before
+// handler
+// A after
+// B after
+// C after
+```
+
+### 和 Express/Koa 中间件的对比
+
+```
+Express 中间件（线性链）：
+  app.use(logger)      // 1
+  app.use(auth)        // 2
+  app.use(parser)      // 3
+  app.get('/', handler) // 4
+  // 执行：1 → 2 → 3 → 4（顺序）
+
+Koa 中间件（洋葱模型）：
+  app.use(logger)      // 外层
+  app.use(auth)        // 中层
+  app.use(parser)      // 内层
+  // 执行：logger before → auth before → parser before → handler → parser after → auth after → logger after
+
+mini-dsh WaterfallBus（洋葱模型，同 Koa）：
+  ctx.onWaterfall('agent/request', logger)   // 先注册 = 内层
+  ctx.onWaterfall('agent/request', auth)     // 后注册 = 外层
+  // 执行：auth before → logger before → handler → logger after → auth after
+```
+
+mini-dsh 的洋葱模型和 Koa 一样——后注册的在外层。
+
+### 事件类型设计原则
+
+```ts
+// ✅ 好的事件类型：名词/动词，清晰描述发生了什么
+'turn/start'      // 一轮对话开始
+'turn/end'        // 一轮对话结束
+'step/start'      // 一个 step 开始
+'tool/call'       // 工具被调用
+'tool/result'     // 工具返回结果
+
+// ❌ 坏的事件类型：模糊、太泛
+'event'           // 什么事件？
+'data'            // 什么数据？
+'do-something'    // 命令式，不是描述式
+```
+
+事件类型用 `namespace/action` 格式——`turn/start` 而非 `turnStart`。这和 dsh 的命名一致，也方便用前缀过滤（`tool/*` 匹配所有工具事件）。
+
+### Q5: SerialBus 的监听器执行顺序有保证吗？
+
+有——按注册顺序执行。先 `ctx.on` 的先执行。这让日志监听器在业务监听器前执行（先记录再处理）。
+
+### Q6: WaterfallBus 的 next 不调会怎样？
+
+不调 `next` 就是"短路"——后续监听器和 handler 都不执行，直接返回当前监听器的返回值。这是拦截器的核心能力：
+
+```ts
+ctx.onWaterfall('agent/request', (p, next) => {
+  if (isBlocked(p)) return { content: '请求被拦截' }  // 短路，不调 next
+  return next(p)  // 正常放行
+})
+```
+
+### Q7: 能移除已注册的监听器吗？
+
+能。`ctx.on()` 和 `ctx.onWaterfall()` 都返回 dispose 函数——调用即移除。且随插件 unmount 自动移除（可逆 effect）。
+
+```ts
+const dispose = ctx.on('turn/end', handler)
+// ... later
+dispose()  // 移除监听器
+```
+
+### Q8: 事件 payload 的类型怎么保证？
+
+TypeScript 泛型——`EventKey<T>` 关联事件名和 payload 类型：
+
+```ts
+ctx.on('turn/end', (p: TurnEndPayload) => { ... })
+// p 的类型由 'turn/end' 自动推导
+```
+
+mini-dsh 简化了类型推导（用 `unknown`），真实 dsh 有完整的类型映射。
+
+### Q9: SerialBus 和 Node.js EventEmitter 有什么区别？
+
+| 方面 | EventEmitter | SerialBus |
+|---|---|---|
+| 类型安全 | 无（字符串事件名） | 有（EventKey<T>） |
+| 生命周期 | 手动 off | 自动（onDispose） |
+| 错误处理 | 'error' 事件特殊 | 无特殊事件 |
+
+### Q10: WaterfallBus 的 next 能调多次吗？
+
+不能——`next` 只能调一次。调多次会导致 handler 执行多次，结果不可预测。这是洋葱模型的约束——每层只调一次 next，形成线性链。
+
+### Q11: 事件 payload 能修改吗？
+
+Serial 事件：监听器不该修改 payload（其他监听器也收到同一个 payload）。
+Waterfall 事件：监听器可以修改 payload 传给 next——`next(modifiedPayload)`。这是 waterfall 的核心能力——拦截修改。
+
+### Q12: 事件系统能用来做 IPC 吗？
+
+不能——mini-dsh 的事件是进程内的（同一 context）。8。跨进程通信用 HTTP（第 11 章）或 MCP（第 12 章）。事件是"进程内扩展点"，不是"进程间通信"。
+
+---
+
+## 11.5 事件驱动架构深入
+
+### Serial vs Waterfall 的本质区别
+
+```
+Serial（广播）：
+  事件 → [监听器A, 监听器B, 监听器C] → 各自独立处理
+  所有监听器收到同一个 payload，互不影响
+  像"发通知"——通知群里所有人，各人各做各的
+
+Waterfall（洋葱）：
+  事件 → 监听器A → 监听器B → 监听器C → 最终结果
+  每层可以修改 payload，传给下一层
+  像"流水线"——每道工序处理半成品，传给下一道
+```
+
+| 方面 | Serial | Waterfall |
+|---|---|---|
+| 数据流 | 一对多广播 | 链式传递 |
+| 可修改 payload | 不该修改 | 可以修改 |
+| 执行顺序 | 不保证（同步时按注册序） | 严格按注册序 |
+| next 委托 | 无 | 必须调 next 才继续 |
+| 典型用途 | 日志、通知、副作用 | 中间件、拦截器、变换 |
+
+### 洋葱模型的实际例子
+
+mini-dsh 的 waterfall 事件可以用来做"请求中间件"：
+
+```ts
+// 假设有一个 'request' waterfall 事件
+bus.onWaterfall('request', (payload, next) => {
+  console.log('[log] 请求开始:', payload.url)
+  return next(payload)  // 传给下一层
+})
+
+bus.onWaterfall('request', (payload, next) => {
+  payload.headers = { ...payload.headers, 'Authorization': 'Bearer ...' }
+  return next(payload)  // 加了 header 后传给下一层
+})
+
+bus.onWaterfall('request', (payload, next) => {
+  // 最后一层：实际发请求
+  return fetch(payload.url, payload.headers)
+})
+```
+
+执行顺序：log → 加 header → 发请求。每层可以修改 payload、可以短路（不调 next）、可以包 try/catch。这就是 Koa/Express 中间件的原理。
+
+### 事件溯源 vs 直接调用
+
+```ts
+// 直接调用：调用方知道被调方
+toolRegistry.executeCall(call)
+log.append(result)
+
+// 事件驱动：发事件，不知道谁处理
+bus.emit('tool/call', call)  // 谁监听？不关心
+```
+
+事件驱动的优势：**解耦**。发事件方不依赖处理方——可以加新监听器（如日志、监控）而不改发事件方。劣势：**隐式依赖**——看代码不知道谁处理事件，要全局搜索。
+
+mini-dsh 的选择：核心流程用直接调用（agent loop → toolRegistry），扩展点用事件（onAssistantMessage、onToolResult）。**关键路径显式，扩展点隐式**——兼顾可读性和可扩展性。
+
+### 和 Node.js EventEmitter 的对比
+
+| 方面 | EventEmitter | mini-dsh EventBus |
+|---|---|---|
+| 类型安全 | 无（字符串事件名） | 有（EventKey\<T\>） |
+| 生命周期 | 手 off | 自动 onDispose |
+| 错误处理 | 'error' 事件特殊 | 无特殊事件 |
+| waterfall | 不支持 | 支持 |
+| 逆序卸载 | 不支持 | 支持 |
+
+EventEmitter 是"裸"事件系统，mini-dsh 的 EventBus 是"插件生命周期感知"的事件系统——监听器自动跟踪到 scope，插件卸载时自动清理。
+
+### 事件系统的三层抽象
+
+```
+层 1：SerialBus       → 一对多广播，监听器独立处理
+层 2：WaterfallBus    → 链式传递，每层可修改 payload
+层 3：EventBus        → 整合 serial + waterfall + 插件生命周期
+```
+
+EventBus 是统一入口——`bus.on(key, fn)` 自动跟踪到 scope，`bus.onWaterfall(key, fn)` 走洋葱模型。插件作者不需要关心底层是 serial 还是 waterfall——EventBus 根据 event key 的类型自动路由。
+
+---
+
 ## 12. 下一章预告
 
 **第 4 章：Session Log**——dsh 的"真相源"。实现 append-only 事件日志：session 事件 append 到 log，`deriveMessages()` 从 log 投影出模型可见的消息历史。"Model-visible means logged"——任何到达模型的东西都必须从 log 可重建。fork/resume/回放都从这条流派生。

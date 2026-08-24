@@ -405,6 +405,300 @@ mini-dsh 是**串行**（for 循环依次 await）。dsh 的真实实现支持�
 
 ---
 
+## 10.5 补充：Agent Loop 深入
+
+### Turn 和 Step 的关系
+
+```
+Turn（一轮对话）：
+  用户发一条消息 → 可能多个 Step → 返回最终回复
+
+Step（单步）：
+  一次 LLM 请求 → 可能触发工具调用 → 可能继续下一个 Step
+
+  Step 1: LLM → "调用 calc" → 执行 calc → 结果写入 log
+  Step 2: LLM → "调用 readFile" → 执行 readFile → 结果写入 log
+  Step 3: LLM → "最终回复" → 无工具调用 → Turn 结束
+```
+
+为什么一个 Turn 要多个 Step？因为模型可能连续调多个工具——每调一个工具，结果要写回 log，再让模型看新 log 决定下一步。
+
+### Step 循环的终止条件
+
+```ts
+while (true) {
+  const response = await llm.chat(messages, tools)
+  // ...
+  if (response.toolCalls === undefined || response.toolCalls.length === 0) {
+    break  // 无工具调用 → Turn 结束
+  }
+  if (step >= maxSteps) {
+    break  // 超过最大 step 数 → 强制结束
+  }
+}
+```
+
+两个终止条件：
+1. **模型不调工具**——模型给出最终回复，Turn 自然结束
+2. **超过 maxSteps**——防止无限循环（模型一直调工具不停）
+
+### maxSteps 的作用
+
+```
+maxSteps = 20（默认）
+
+如果模型一直调工具：
+  Step 1: 调 calc
+  Step 2: 调 readFile
+  ...
+  Step 20: 调 writeFile
+  → 超过 maxSteps，强制结束
+  → 返回最后的 assistant 消息（可能不完整）
+```
+
+maxSteps 是安全阀——防止模型陷入"工具调用死循环"。默认 20 对大多数场景够用。
+
+### deriveMessages 的角色
+
+每个 Step 开始时，从 SessionLog 投影出消息数组：
+
+```
+SessionLog 事件流：
+  [0] turn/start
+  [1] user/message "算 1+1"
+  [2] step/start
+  [3] assistant/message "" + toolCalls: [calc]
+  [4] tool/result "2"
+  [5] step/end
+  [6] step/start
+  [7] assistant/message "1+1=2"
+  [8] step/end
+  [9] turn/end
+
+Step 1 的 messages = deriveMessages([0-1]) = [{ role: 'user', content: '算 1+1' }]
+Step 2 的 messages = deriveMessages([0-4]) = [{ user: '算 1+1' }, { assistant: '', toolCalls: [calc] }, { tool: '2' }]
+```
+
+每个 Step 看到的 messages 越来越长——因为前一个 Step 的工具结果已经 append 到 log 了。
+
+### 事件序列
+
+一个完整的 Turn 产生这些事件：
+
+```
+turn/start       ← Turn 开始
+  user/message   ← 用户消息写入 log
+  step/start     ← Step 1 开始
+    assistant/message  ← 模型回复（含 toolCalls）
+    tool/call     ← 工具被调用
+    tool/result   ← 工具返回
+  step/end       ← Step 1 结束
+  step/start     ← Step 2 开始
+    assistant/message  ← 模型最终回复
+  step/end       ← Step 2 结束
+turn/end         ← Turn 结束
+```
+
+这些事件通过 `ctx.emit` 广播——监听器可以用来做日志、telemetry、UI 更新等。
+
+### AgentLoop 和 LlmSeam 的关系
+
+```
+AgentLoop 不直接调 DeepSeek API：
+  llm.chat(messages, tools)
+    ↓
+  LlmSeam 路由到当前 provider
+    ↓
+  provider 可能是 MockLlm / DeepSeekLlm / OpenAiLlm
+```
+
+AgentLoop 只依赖 `Llm` 接口——不知道背后是谁。换 provider（第 8 章）就是换 seam 的 provider，AgentLoop 代码不改。
+
+### Q5: 模型一次返回多个工具调用会怎样？
+
+```ts
+// 模型返回
+{ content: '', toolCalls: [{ name: 'calc', args: { expr: '1+1' } }, { name: 'echo', args: { msg: 'hi' } }] }
+```
+
+mini-dsh 顺序执行所有工具调用——逐个 `executeCall`，结果都写入 log。下一个 Step 模型看到所有工具结果。真实 dsh 支持并行执行（Promise.all），mini-dsh 简化为顺序。
+
+### Q6: 如果 LLM 请求失败（如网络错误）会怎样？
+
+`llm.chat()` 抛错 → 错误冒泡出 `turn()` → 调用者收到错误。mini-dsh 不在 turn 内部 catch——让调用者决定怎么处理（重试、显示错误等）。
+
+### Q7: turn 能被中断吗？
+
+mini-dsh 不能——`turn()` 是一个 await，一旦开始就跑到结束或抛错。真实 dsh 支持 `AbortSignal` 中断 turn——传入 signal，调 `abort()` 时 turn 停止。
+
+### Q8: SessionLog 和 AgentLoop 是什么关系？
+
+```
+AgentLoop 依赖 SessionLog：
+  - turn 开始时 append user message
+  - 每个 step 从 log.deriveMessages() 取消息
+  - 模型回复 append 到 log
+  - 工具结果 append 到 log
+```
+
+AgentLoop 是 SessionLog 的**消费者**和**生产者**——读 log 投影消息，写 log 记录事件。这是"log 是真相源"的体现——所有状态都从 log 派生。
+
+### Q9: AgentLoop 的状态机是怎样的？
+
+```
+Turn 状态机：
+  idle → running → (step loop) → done/error
+
+  idle ──turn(msg)──→ running
+  running ──step 1──→ running（有 toolCalls）
+  running ──step 2──→ running（有 toolCalls）
+  ...
+  running ──step N──→ done（无 toolCalls 或超 maxSteps）
+  running ──error──→ error（LLM 或工具抛错）
+```
+
+### Q10: 为什么不在每个 step 之间加 sleep？
+
+mini-dsh 的 step 循环是紧凑的——Step 1 结束立即开始 Step 2。DeepSeek API 的 429 重试（第 8 章）已经处理了限流。
+
+### Q11: turn 的返回值是什么？
+
+返回最终 assistant 消息的 `content` 字符串。如果最后一个 step 没有 assistant 消息（如 maxSteps 超限），返回空字符串。
+
+### Q12: 能在 turn 过程中插入额外消息吗？
+
+不能——`turn()` 是原子操作。要插入消息，等 turn 结束再调 `turn()`。真实 dsh 支持流式输入，mini-dsh 简化了。
+
+### Q13: AgentLoop 和 ToolRegistry 的关系？
+
+AgentLoop 是 ToolRegistry 的消费者——每个 step 从 `registry.specs()` 取工具列表给 LLM，用 `registry.executeCall()` 执行工具调用。工具可动态增删，AgentLoop 自动适应。
+
+### Q14: 多个 turn 之间状态怎么传递？
+
+通过 SessionLog——turn 1 的所有事件都在 log 里，turn 2 开始时 `deriveMessages()` 包含 turn 1 的全部消息。这让多轮对话自然连续——不需要显式传"上一轮的回复"。
+
+```
+turn 1: "我叫小明" → "你好小明"
+turn 2: "我叫什么？" → deriveMessages 包含 turn 1 → "你叫小明"
+```
+
+---
+
+## 11.5 Agent Loop 的状态机视角
+
+### Turn 的状态转移
+
+一个 turn 是一个有限状态机：
+
+```
+                    ┌─────────┐
+                    │  IDLE   │ ← turn() 调用前
+                    └────┬────┘
+                         │ turn(userMsg)
+                         ▼
+                    ┌─────────┐
+              ┌─────│ RUNNING │←────────┐
+              │     └────┬────┘          │
+              │          │               │ 有 tool_calls
+              │          ▼               │
+              │     ┌─────────┐          │
+              │     │TOOL_CALL│──────────┘
+              │     └────┬────┘
+              │          │ 无 tool_calls
+              │          ▼
+              │     ┌─────────┐
+              └────▶│  DONE   │ → 返回 content
+                    └─────────┘
+
+异常路径：
+  RUNNING ──maxSteps超限──▶ DONE（返回当前最佳结果）
+  RUNNING ──LLM抛错──▶ ERROR（抛出）
+  TOOL_CALL ──工具抛错──▶ RUNNING（错误写进 log，继续下一 step）
+```
+
+每个 step 是 RUNNING → TOOL_CALL → RUNNING 的循环。没有 tool_calls 时退出循环，进入 DONE。
+
+### Step 的数据流
+
+```
+Step N:
+  ┌──────────────────────────────────────────────────┐
+  │ 1. deriveMessages(log) → messages[]              │
+  │    从 log 投影出模型可见的消息历史                 │
+  │ 2. llm.chat(messages, tools) → assistantMsg      │
+  │    调 LLM，拿到 assistant 回复（可能含 tool_calls）│
+  │ 3. log.append(session/assistant, assistantMsg)   │
+  │    先写 log——"Model-visible means logged"        │
+  │ 4. assistantMsg.tool_calls 为空？                │
+  │    是 → step 结束，turn 完成                      │
+  │    否 → 对每个 tool_call:                        │
+  │      4a. registry.executeCall(call) → result    │
+  │      4b. log.append(session/tool_result, result) │
+  │    → 继续下一个 step                             │
+  └──────────────────────────────────────────────────┘
+```
+
+关键：**先写 log 再执行**。assistant 消息先 append 到 log，然后才执行 tool_calls。这保证了 log 是完整的真相源——即使 tool 执行中途崩溃，log 里已有 assistant 的请求。
+
+### 和 ReAct 模式的关系
+
+mini-dsh 的 agent loop 是 ReAct（Reasoning + Acting）模式的实现：
+
+```
+ReAct 循环：
+  Thought → Action → Observation → Thought → Action → ...
+
+mini-dsh 的 step：
+  assistant 消息（含 reasoning）→ tool_call → tool_result → 下一个 assistant → ...
+```
+
+| ReAct | mini-dsh |
+|---|---|
+| Thought | assistant 消息的 content |
+| Action | tool_calls 里的 name + arguments |
+| Observation | tool_result 的 content |
+| 循环终止 | 无 tool_calls（模型给出最终回答） |
+
+ReAct 是 2022 年的论文，dsh 的 agent loop 是 ReAct 的工程化实现——加了 Session Log、权限控制、错误处理、事件驱动。
+
+### 为什么不用 LangChain 的 Agent？
+
+| 方面 | LangChain Agent | mini-dsh AgentLoop |
+|---|---|---|
+| 架构 | 框架预设流程 | 插件组合，无特权核心 |
+| 工具 | 预定义 Tool 类 | 任意 Tool 接口，registry 管理 |
+| 状态 | 框架管理 | Session Log（事件溯源） |
+| 扩展 | 继承 / callback | 事件 + seam |
+| 可测试 | mock 整个框架 | mock LLM seam，其余真实 |
+
+mini-dsh 的设计更"原语化"——不预设"agent 应该怎么工作"，而是提供组合原子（log + event + seam + plugin），让 agent loop 本身也是插件。
+
+### Agent Loop 的可测试性
+
+Agent Loop 的所有外部依赖都通过 seam 注入：
+
+```
+LlmSeam     → mock LLM（返回预设响应）
+ToolRegistry → 真实 registry + mock 工具
+SessionLog  → 真实 log（内存）
+EventBus    → 真实 bus
+```
+
+测试时只 mock LLM seam——其余用真实实现。这让测试既快又真实：快（mock LLM 不调 API），真实（log/event/registry 都是真实代码路径）。
+
+```ts
+// 测试 agent loop
+const mockLlm = createMockLlm([
+  { content: '', tool_calls: [{ name: 'calc', arguments: '{"expr":"1+1"}' }] },
+  { content: '结果是 2' },
+])
+provideSeam(ctx, LlmSeam, mockLlm)
+const reply = await agentLoop.turn('算 1+1')
+assert(reply === '结果是 2')
+```
+
+---
+
 ## 12. 下一章预告
 
 **第 7 章：工具管道**——把本章的极简 ToolRegistry 升级为完整工具管道：JSON Schema 参数验证、工具权限控制、并行调用限制、工具结果格式化。agent loop 代码不用改——工具管道的增强对 agent loop 透明。

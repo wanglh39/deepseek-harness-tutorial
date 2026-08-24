@@ -534,6 +534,103 @@ mini-dsh 复刻了 dsh 的**核心架构理念**，省略了生产级功能—�
 
 ---
 
+## 9.5 补充：端到端流程详解
+
+### 一条消息的完整旅程
+
+以 `dsh.turn('帮我算 23*45')` 为例，追踪数据在 10 章各层中的完整流动：
+
+```
+dsh.turn('帮我算 23*45')
+  │
+  ▼ 1. AgentLoop.turn (Ch 06)
+  │   sessionLog.append({ type: 'user', content: '帮我算 23*45' })
+  │
+  ▼ 2. Step 1 (Ch 06)
+  │   messages = sessionLog.deriveMessages()  (Ch 04)
+  │   tools = registry.specs()               (Ch 07)
+  │   │
+  │   ▼ llmSeam.chat(messages, tools)        (Ch 05 seam → Ch 08 adapter)
+  │   │   toApiMessages(messages)             (Ch 08 格式转换)
+  │   │   fetch('https://api.deepseek.com/...')
+  │   │   parseSSE(resp.body)                 (Ch 08 SSE 解析)
+  │   │   mergeChunks(chunks)                 (Ch 08 chunk 合并)
+  │   │   fromApiMessage(apiResponse)         (Ch 08 格式转换)
+  │   │   ← { content: '', toolCalls: [{ name: 'calc', args: { expr: '23*45' } }] }
+  │   │
+  │   sessionLog.append({ type: 'assistant', toolCalls: [...] })
+  │
+  ▼ 3. 工具执行 (Ch 07)
+  │   registry.executeCall({ name: 'calc', args: { expr: '23*45' } })
+  │   │   ① 查工具 → calcTool
+  │   │   ② 检查权限 → 通过（默认全授予）
+  │   │   ③ 验证 schema → { expr: 'string' } ✓
+  │   │   ④ handler: /^[\d+\-*/().\s]+$/.test('23*45') ✓ → new Function('return (23*45)')() → 1035
+  │   │   ⑤ formatResult(1035) → '1035'
+  │   │   ← { raw: 1035, formatted: '1035' }
+  │   │
+  │   sessionLog.append({ type: 'tool', name: 'calc', content: '1035' })
+  │
+  ▼ 4. Step 2 (Ch 06)
+  │   messages = sessionLog.deriveMessages()  // 现在含工具结果
+  │   llmSeam.chat(messages, tools)
+  │   ← { content: '23*45 = 1035', toolCalls: undefined }
+  │   sessionLog.append({ type: 'assistant', content: '23*45 = 1035' })
+  │
+  ▼ 5. Turn 结束
+  │   无更多 tool_calls → 返回 '23*45 = 1035'
+  │
+  ▼ 6. 返回
+  '23*45 = 1035'
+```
+
+### 10 章各层的职责分工
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  Ch 10 整合：createMiniDsh() 组装所有组件，提供 turn() 快捷方式 │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 09 配置：bootBundle 解析 profile/bundle，拓扑排序插件      │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 08 LLM：DeepSeek API 适配器，SSE 解析，格式转换，重试      │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 07 工具：JSON Schema 验证，权限检查，executeCall 统一入口   │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 06 Agent：Turn/Step 循环，调 LLM → 调工具 → 再调 LLM      │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 05 Seam：LlmSeam 路由到具体 provider（mock/DeepSeek）      │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 04 Log：SessionLog append-only，deriveMessages 投影        │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 03 事件：Serial/WaterfallBus 驱动 turn/step/tool 事件      │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 02 Effect：onDispose 自动回滚，事务性 mount                │
+├─────────────────────────────────────────────────────────────┤
+│  Ch 01 插件：Plugin + PluginHost，万物皆插件                   │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Q7: calc 工具为什么用正则白名单而非 `eval`？
+
+`eval` 会执行任意 JS 代码——模型传 `expr: "require('child_process').execSync('rm -rf /')"` 就能删文件。正则 `/^[\d+\-*/().\s]+$/` 只允许数字和运算符，杜绝代码注入。
+
+### Q8: createMiniDsh 返回的 MiniDsh 对象有哪些字段？
+
+```ts
+interface MiniDsh {
+  host: PluginHost       // 底层 host（可 mount 额外插件）
+  loop: AgentLoop        // agent loop（可调 loop.turn）
+  log: SessionLog        // session log（可读 log.events）
+  registry: ToolRegistry // 工具注册表（可 registry.register）
+  config: Config         // 最终配置
+  turn(message): Promise<string>  // 快捷方式 = loop.turn
+}
+```
+
+高层用 `turn`，低层用 `host/loop/log/registry`——渐进式 API。
+
+---
+
 ## 10. 本章学到的 dsh 理念
 
 | 理念 | 本章实现 | dsh 对应 |
@@ -544,6 +641,33 @@ mini-dsh 复刻了 dsh 的**核心架构理念**，省略了生产级功能—�
 | 渐进构建 | 10 章逐步搭建，无推翻 | 每章都是前一章的增强 |
 | 端到端可用 | CLI 能跑真实对话 | 不是玩具——是可用的 agent |
 | 安全默认 | calc 白名单 + mock 兜底 | 生产级安全默认值 |
+
+### 整合的"惊验"
+
+整合章的代码量很少——大部分是 import + 组装。这是设计好的架构的标志：**整合 = 组装**，不需要写新逻辑。
+
+```
+createMiniDsh() 做的事：
+  1. new PluginHost()           ← 第 1 章
+  2. host.mount(corePlugins)    ← 第 2-9 章的插件
+  3. host.mount(llmPlugin)      ← 第 8 章
+  4. host.mount(toolPlugins)    ← 第 7 章
+  5. return host                ← 完了
+```
+
+没有"整合逻辑"——因为所有逻辑都在插件里。整合只是"把这些插件装到一起"。这就是"万物皆插件"的回报——整合变成纯粹的组装。
+
+### 从 mini-dsh 到真实 dsh
+
+| mini-dsh | 真实 dsh |
+|---|---|
+| 10 章 ~2000 行 | 完整框架 ~数万行 |
+| calc + echo 工具 | FS + Bash + PTY + LSP + ... |
+| mock LLM / DeepSeek | 多 LLM 后端 + 流式 + 重试 |
+| 内存 session log | 持久化 + COW fork |
+| 单进程 | 多进程 + 沙箱 |
+
+架构理念完全一致——mini-dsh 是 dsh 的"教学精简版"，去掉了生产级的复杂度（持久化、多进程、沙箱），保留了核心架构（插件、effect、事件、log、seam）。
 
 ---
 
@@ -567,3 +691,20 @@ mini-dsh 复刻了 dsh 的**核心架构理念**，省略了生产级功能—�
 mini-dsh 的 10 章旅程到此结束。你从零开始，用 TypeScript 渐进式复刻了 DeepSeek Harness 的核心架构——每一章都是可运行的、有测试的、有文档的。
 
 **接下来**：Part 2 加分章节（Python SDK 接入、mini MCP server、极简 Web UI）。
+
+### 回顾：10 章的渐进式构建
+
+```
+第 1 章：PluginHost + DisposableScope     → 能装/卸插件
+第 2 章：事务性 mount + effect API       → install 失败自动回滚
+第 3 章：EventBus（serial + waterfall）  → 事件驱动扩展
+第 4 章：SessionLog + deriveMessages     → 真相源 + 消息投影
+第 5 章：Seam（define/provide/use）     → 可替换能力
+第 6 章：AgentLoop（turn + step）        → 对话流
+第 7 章：ToolRegistry + JSON Schema      → 工具管道
+第 8 章：LlmAdapter + DeepSeek API       → LLM 后端
+第 9 章：Profile + Bundle                → 配置组合
+第 10 章：createMiniDsh + CLI            → 整合成可用产品
+```
+
+每一章都是前一章的**增量增强**——不推翻、不重写。这就是渐进式构建的力量。

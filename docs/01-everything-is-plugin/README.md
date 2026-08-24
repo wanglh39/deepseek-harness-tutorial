@@ -604,6 +604,92 @@ child 的 install 抛错 → child 的 mount 事务性回滚（已注册的 effe
 
 ---
 
+## 9.5 补充：设计决策对比
+
+### 为什么不用 class 继承？
+
+传统 OOP 用继承扩展功能——基类定义核心，子类覆盖方法。但插件系统不适合继承：
+
+```
+继承（不适合）：
+  BaseAgent → WithTools(继承) → WithLogging(继承) → WithCache(继承)
+  问题：继承链固定、编译期决定、不能运行时增删
+
+插件（适合）：
+  host.boot([toolsPlugin, loggingPlugin, cachePlugin])
+  优点：运行时增删、顺序自由、可组合
+```
+
+dsh 选插件而非继承——因为 agent 的能力（工具、日志、缓存）是**运行时组合**的，不是编译期固定的。
+
+### 为什么不用事件发射器（EventEmitter）？
+
+Node.js 的 EventEmitter 也能做插件通信，但有局限：
+
+| 方面 | EventEmitter | mini-dsh 插件 |
+|---|---|---|
+| 类型安全 | 无（字符串事件名） | 有（ServiceKey<T>） |
+| 生命周期 | 手动管理 | 自动（onDispose） |
+| 依赖声明 | 无 | 有（requires） |
+| 卸载顺序 | 无保证 | 反向依赖先卸 |
+
+### 为什么用 `Map` 而非普通对象存插件？
+
+```ts
+// ✅ 用 Map（mini-dsh 的选择）
+private readonly installed = new Map<string, ...>()
+
+// ❌ 用普通对象
+private readonly installed: Record<string, ...> = {}
+```
+
+Map 的优势：
+- 键可以是任意字符串（包括 `__proto__`、`constructor` 等保留字）
+- 有 `.size` 属性，O(1) 大小查询
+- 迭代顺序是插入顺序（对象键的顺序在 ES2015 后也是插入序，但 Map 更明确）
+- 性能更好（V8 优化了 Map）
+
+### Q7: `requires` 检查在 mount 时还是 boot 时？
+
+mount 时。每次 `mount(plugin)` 都检查 `plugin.requires` 里的依赖是否已安装。这比 boot 时统一检查更早发现问题——但要求调用者排好顺序（或用 `boot` 自动拓扑排序）。
+
+### Q8: 插件能访问其他插件的服务吗？
+
+能。通过 `ctx.consume(ServiceKey)` 取出其他插件 provide 的服务。但要在 `requires` 里声明依赖——否则 consume 时服务可能还没 provide。
+
+```ts
+definePlugin('my-plugin', (ctx) => {
+  const registry = ctx.consume(ToolRegistryKey)  // 取别的插件 provide 的服务
+  // ...
+}, ['core/tools'])  // 声明依赖，保证 core/tools 先装
+```
+
+### Q9: 插件能热加载吗？
+
+mini-dsh 支持——`host.mount(plugin)` 可以在运行时随时调，不限于 boot 时。`mount` 返回 Disposable，`dispose()` 卸载。这让"运行时加插件"成为可能——比如用户执行某个命令时才加载对应工具插件。
+
+### Q10: 为什么插件用函数而不是类？
+
+```ts
+// 函数式（mini-dsh 的选择）
+definePlugin('my-plugin', (ctx) => { ... })
+
+// 类式（不用）
+class MyPlugin implements Plugin { install(ctx) { ... } }
+```
+
+函数式更轻量——不需要 `new`、不需要 `this`、不需要继承。插件就是一个"安装函数"——给它 context，它往上面注册东西。这也和 dsh 的"函数式优先"风格一致。
+
+### Q11: boot 和逐个 mount 有什么区别？
+
+`boot(plugins)` 是"批量 mount + 拓扑排序"——自动按 `requires` 依赖排顺序，然后逐个 mount。逐个 `mount` 需要调用者自己排顺序。boot 是便捷方法，底层还是调 mount。
+
+### Q12: 插件能 mount 自己吗？
+
+不能——`mount` 是 `PluginHost` 的方法，插件 install 时拿到的是 `Context`，不是 `PluginHost`。但插件可以通过 `ctx.mount(child)` mount 子插件——Context 暴露了受限的 mount 能力。这是"插件可以组合子插件，但不能自引用"的设计。
+
+---
+
 ## 10. 下一章预告
 
 **第 2 章：可逆 effect**——深入 Disposable 的语义。我们会实现 effect 的**事务性**：一次 install 里多个 effect 要么全部成功、要么全部回滚（install 抛错时自动撤销已注册的）。还会引入 `ctx.effect(fn)` 让任意副作用都变成可逆的。

@@ -498,6 +498,203 @@ MCP_ERRORS = {
 
 ---
 
+## 8.5 补充：MCP 协议深入
+
+### JSON-RPC 2.0 规范要点
+
+MCP 基于 JSON-RPC 2.0。理解几个关键规范点：
+
+**请求 vs 通知**：
+```
+请求（有 id，必须有响应）：
+  {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+  → {"jsonrpc": "2.0", "id": 1, "result": {...}}
+
+通知（无 id，无响应）：
+  {"jsonrpc": "2.0", "method": "notifications/initialized"}
+  → （不回复）
+```
+
+`id` 的存在与否区分请求和通知。mini-dsh 的 `handleMcpRequest` 用 `if (id === undefined) return null` 处理——返回 null 告诉 stdio 层别写 stdout。
+
+**id 的类型**：
+```ts
+id?: number | string  // 可以是数字或字符串
+```
+
+有些客户端用字符串 id（如 UUID），有些用递增数字。mini-dsh 两种都支持（`id?: number | string`）。
+
+**批量请求**（JSON-RPC 2.0 支持，但 MCP 不用）：
+```json
+[
+  {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+  {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {...}}
+]
+```
+
+MCP 协议规定每行一条消息，不支持批量——简化实现。
+
+### MCP 工具格式 vs 内部格式 vs OpenAI 格式
+
+三种格式对比：
+
+```
+内部 ToolSpec（Ch 06-07）：
+  { name: 'calc', description: '...', parameters: { type: 'object', ... } }
+
+MCP 格式（Ch 12）：
+  { name: 'calc', description: '...', inputSchema: { type: 'object', ... } }
+  //                                    ↑ 重命名 parameters → inputSchema
+
+OpenAI/DeepSeek 格式（Ch 08）：
+  { type: 'function', function: { name: 'calc', description: '...', parameters: {...} } }
+  //                    ↑ 包一层 function
+```
+
+每种格式都做了微调——适配器模式（Ch 05/08）的核心就是隔离这些差异。
+
+### MCP content 格式
+
+工具调用的返回值在 MCP 里包装成 `content` 数组：
+
+```json
+{
+  "content": [
+    { "type": "text", "text": "1035" }
+  ]
+}
+```
+
+为什么是数组？因为 MCP 支持多种内容类型——text、image、resource。mini-dsh 只用 text，但格式上预留了扩展空间：
+
+```
+content: [
+  { type: 'text', text: '计算结果：' },
+  { type: 'text', text: '1035' },
+  // 未来可加：{ type: 'image', data: 'base64...' }
+]
+```
+
+### initialize 握手详解
+
+```
+客户端 → server: initialize 请求
+  { method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {...} } }
+
+server → 客户端: initialize 响应
+  { result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mini-dsh', version: '0.0.0' } } }
+
+客户端 → server: initialized 通知
+  { method: 'notifications/initialized' }
+  // 无响应，表示握手完成
+```
+
+握手过程交换双方的能力（capabilities）——客户端告诉 server 它支持什么，server 告诉客户端它支持什么。mini-dsh 声明 `capabilities: { tools: {} }`——只支持 tools 能力。
+
+### stdio 通信的细节
+
+```
+客户端进程                    server 进程（mini-dsh）
+──────────                    ─────────────────────
+  stdin  ──────────────────→  stdout（server 读这里）
+  stdout ←──────────────────  stdin（server 写这里）
+```
+
+等等，方向反了？实际上：
+- 客户端往 server 的 **stdin** 写请求
+- 客户端从 server 的 **stdout** 读响应
+
+在 mini-dsh 的 MCP 插件里：
+```ts
+const rl = readline.createInterface({
+  input: process.stdin,    // 读客户端发来的请求
+  output: process.stdout,  // （terminal: false 时不回显）
+  terminal: false,
+})
+rl.on('line', (line) => {
+  // 处理请求
+  process.stdout.write(JSON.stringify(response) + '\n')  // 往 stdout 写响应
+})
+```
+
+### Q7: 为什么 `terminal: false`？
+
+`terminal: true`（默认）时，readline 会把输入回显到 output——这在终端交互时有用（你打字能看到），但在 JSON-RPC 通信时会干扰：每收到一行请求，都会把请求回显到 stdout，客户端会收到多余的文本。`terminal: false` 关闭回显，保证 stdout 只有响应。
+
+### Q8: MCP server 能同时处理多个请求吗？
+
+`rl.on('line', async (line) => { ... })` 的回调是 async 的——如果客户端快速发多条请求，多个回调可能并发执行。但 mini-dsh 的 ToolRegistry 不是并发安全的（共享状态）。MCP 协议规定客户端应等上一个响应再发下一个——所以实践中不会并发。
+
+### Q9: 如何调试 MCP 通信？
+
+用 `echo` 管道手动发请求：
+
+```sh
+# 列工具
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | npx tsx mcp-cli.ts
+
+# 调用 calc
+echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"calc","arguments":{"expr":"1+1"}}}' | npx tsx mcp-cli.ts
+
+# 未知方法（看错误响应）
+echo '{"jsonrpc":"2.0","id":3,"method":"foo/bar","params":{}}' | npx tsx mcp-cli.ts
+```
+
+### Q10: MCP 协议版本是什么？
+
+mini-dsh 用 `2024-11-05` 版本——这是 MCP 的第一个正式版本。Anthropic 可能会发布新版本，但 JSON-RPC 基础不变。`initialize` 握手时交换 `protocolVersion` 确保双方兼容。
+
+### Q11: MCP server 和 HTTP server 能同时挂吗？
+
+能——两者是不同插件，可同时 mount。HTTP server 监听端口，MCP server 监听 stdin/stdout，互不干扰。一个 mini-dsh 实例可以同时服务 Python SDK（HTTP）和 Claude Desktop（MCP）。
+
+### Q12: MCP 支持资源（resources）和提示（prompts）吗？
+
+MCP 协议有三种能力：tools、resources、prompts。mini-dsh 只实现了 tools——最常用的能力。resources（如文件内容暴露）和 prompts（如预设提示模板）是 MCP 的扩展，mini-dsh 简化了。
+
+### Q13: 为什么 MCP 用 stdio 而非 Unix socket？
+
+stdio 更简单——不需要路径、端口管理。客户端启动 server 进程，stdin/stdout 自动连接。Unix socket 需要路径管理、权限控制。MCP 选 stdio 因为 LLM 客户端通常本地启动 server——stdio 最简单。
+
+### Q14: MCP 和 HTTP API 有什么区别？
+
+| 方面 | HTTP API（第 11 章） | MCP server（本章） |
+|---|---|---|
+| 传输 | HTTP + JSON | stdio + JSON-RPC |
+| 调用方 | Python SDK / Web UI | Claude Desktop / 其他 LLM 客户端 |
+| 发现 | 硬编码端点 | `tools/list` 动态发现 |
+| 握手 | 无 | `initialize` 握手 |
+| 生命周期 | server 长驻 | client 启动/关闭 server 进程 |
+
+两者暴露同一个 ToolRegistry——不同协议适配不同消费者。
+
+### Q15: MCP server 能暴露非工具能力吗？
+
+MCP 协议有三种能力：tools、resources、prompts。mini-dsh 只实现 tools。resources 可以暴露 session log（让客户端读历史），prompts 可以暴露预设模板（如"代码审查"提示词）。mini-dsh 简化了——tools 是最常用的能力。
+
+### MCP 的生态意义
+
+MCP 是 Anthropic 2024 年发布的开放协议——目标是让 LLM 客户端（Claude Desktop、Cursor 等）能统一调用外部工具。之前每个客户端有自己的工具格式，工具开发者要为每个客户端写适配。MCP 统一了接口——写一个 MCP server，所有支持 MCP 的客户端都能用。
+
+mini-dsh 的 MCP server 让 mini-dsh 的工具能被 Claude Desktop 调用——这就是"接入生态"的价值。虽然 mini-dsh 是教学项目，但它的 MCP server 是协议兼容的，真的能和 Claude Desktop 对话。
+
+### JSON-RPC 的简洁性
+
+MCP 用 JSON-RPC 2.0——一个极简的 RPC 协议：
+
+```json
+// 请求
+{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+// 响应
+{"jsonrpc": "2.0", "id": 1, "result": { "tools": [...] }}
+// 错误
+{"jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "Method not found" }}
+```
+
+四个字段：`jsonrpc`（版本）、`id`（请求ID）、`method`/`params`（方法+参数）、`result`/`error`（结果或错误）。比 REST API 更简单——没有 HTTP 方法、URL 路径、状态码。
+
+---
+
 ## 9. 下一章预告
 
 **第 13 章：极简 Web UI**——单 HTML 文件聊天界面，调 mini-dsh 的 HTTP API（第 11 章）。显示聊天消息 + 事件流 + 工具列表。

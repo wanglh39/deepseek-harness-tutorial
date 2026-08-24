@@ -638,6 +638,22 @@ parseSSE(stream, {
 
 `buffer` 把半截拼起来，等下次 `read()` 补全后再按 `\n\n` 分割。这是流处理的标准模式。
 
+### Q8: `encodeSSE` 是做什么的？
+
+`encodeSSE` 是 `parseSSE` 的逆操作——把 JSON 对象数组编码成 SSE 字符串。主要用于测试：mock fetch 返回 SSE 格式的响应。
+
+```ts
+const sseText = encodeSSE([
+  { choices: [{ delta: { content: 'hi' } }] },
+  { choices: [{ delta: { content: '!' } }] },
+])
+// "data: {...}\n\ndata: {...}\n\ndata: [DONE]\n\n"
+```
+
+### Q9: 为什么 `fromApiToolCall` 要 try/catch JSON.parse？
+
+模型可能返回不完整的 arguments JSON（尤其流式时 chunk 边界可能切在不完整的位置）。`try/catch` 兜底为空对象 `{}`，让工具收到空参数而非崩溃——工具的 schema 验证会捕获"缺少 required 参数"并给模型可读的错误。
+
 ---
 
 ## 9. 练习（可选）
@@ -672,6 +688,10 @@ parseSSE(stream, {
 | 防御性 | 重试 + arguments 非法 JSON 兜底 | 生产级健壮性 |
 | 依赖注入 | `fetchFn` 注入，测试可控 | dsh 的可测试性设计 |
 | 零依赖 | 手写 SSE 解析器，不用 eventsource 库 | 教学项目的零依赖原则 |
+
+### 适配器模式的本质
+
+适配器是"格式转换器"——把外部 API 的格式转成内部接口的格式。mini-dsh 的 LlmAdapter 把 DeepSeek API 的 `{ choices: [{ message: { content, tool_calls } }] }` 转成内部的 `{ content, toolCalls }`。内部代码只认内部格式——换 LLM 后端只需换适配器，不用改 agent loop。
 
 ---
 

@@ -431,6 +431,280 @@ HTTP server 在每个响应头加 `Access-Control-Allow-Origin: *`。这让浏�
 
 ---
 
+## 6.5 补充：HTTP API 设计深入
+
+### REST API 设计原则
+
+mini-dsh 的 HTTP API 遵循 REST 风格：
+
+```
+GET  /health      ← 查询（无副作用，幂等）
+GET  /tools       ← 查询（无副作用，幂等）
+POST /chat        ← 操作（有副作用，非幂等）
+POST /chat/log    ← 操作（有副作用，非幂等）
+```
+
+- GET 用于查询——不修改状态，多次调用结果相同（幂等）
+- POST 用于操作——可能修改状态（如 SessionLog append），多次调用结果不同
+
+### 请求/响应格式
+
+所有 POST 请求体和响应都是 JSON：
+
+```
+请求头：
+  Content-Type: application/json
+
+请求体：
+  { "message": "你好" }
+
+响应头：
+  Content-Type: application/json
+  Access-Control-Allow-Origin: *
+
+响应体：
+  { "reply": "你好！我是 mini-dsh 助手。" }
+```
+
+### 错误处理
+
+```
+400 Bad Request     ← 参数不合法（如缺 message 字段）
+404 Not Found       ← 路由不匹配
+500 Internal Error  ← 服务端异常（如 LLM API 错误）
+```
+
+```ts
+// 400：参数验证
+if (typeof message !== 'string') {
+  sendJson(res, 400, { error: 'missing "message" field' })
+  return
+}
+
+// 404：路由不匹配
+sendJson(res, 404, { error: `not found: ${method} ${url}` })
+
+// 500：服务端异常
+catch (err) {
+  sendJson(res, 500, { error: (err as Error).message })
+}
+```
+
+### CORS 详解
+
+```
+简单请求（GET POST 无自定义头）：
+  浏览器直接发请求，server 响应加 CORS 头即可
+
+预检请求（有自定义头、非简单方法）：
+  浏览器先发 OPTIONS → server 返回 204 + CORS 头
+  → 浏览器再发实际请求
+```
+
+mini-dsh 的 CORS 处理：
+```ts
+res.setHeader('Access-Control-Allow-Origin', '*')        // 允许任何来源
+res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')  // 允许的方法
+res.setHeader('Access-Control-Allow-Headers', 'Content-Type')        // 允许的头
+if (req.method === 'OPTIONS') {  // 预检
+  res.writeHead(204)
+  res.end()
+  return
+}
+```
+
+### Python SDK 的错误处理
+
+```python
+try:
+    reply = client.chat("你好")
+except urllib.error.URLError as e:
+    print(f"网络错误: {e}")
+except json.JSONDecodeError as e:
+    print(f"响应不是合法 JSON: {e}")
+except KeyError as e:
+    print(f"响应缺少字段: {e}")
+```
+
+SDK 没有内置错误处理——让调用者决定怎么处理。这是"让调用者控制"的设计原则。
+
+### readBody 的流处理模式
+
+```ts
+function readBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let body = ''
+    req.on('data', (chunk) => { body += chunk })  // 逐块拼接
+    req.on('end', () => resolve(body))             // 完成时 resolve
+    req.on('error', reject)                        // 错误时 reject
+  })
+}
+```
+
+这是 Node.js 流的**标准 Promise 包装模式**：
+1. 创建 Promise
+2. 监听 'data' 事件逐块收集
+3. 监听 'end' 事件 resolve
+4. 监听 'error' 事件 reject
+
+在 Python 中等价于：
+```python
+body = req.read()  # http.server 的 read() 一次性读完
+# 或流式：
+# chunks = []
+# while chunk := req.read(1024):
+#     chunks.append(chunk)
+# body = b''.join(chunks)
+```
+
+### Q7: 为什么 HTTP server 插件不自己注册路由？
+
+mini-dsh 的 HTTP server 插件硬编码了 4 个路由（/health, /chat, /chat/log, /tools）。真实 dsh 用路由表——其他插件可以注册路由：
+
+```ts
+// dsh 的方式（mini-dsh 简化了）
+ctx.provide(HttpRouteKey, { method: 'GET', path: '/my-api', handler: myHandler })
+// HTTP server 插件从 HttpRouteKey 收集所有路由
+```
+
+mini-dsh 简化为硬编码——教学聚焦于"HTTP server 是插件"这个理念，而非路由框架。
+
+### Q8: Python SDK 怎么处理超时？
+
+```python
+client = MiniDshClient("http://localhost:3000", timeout=10)
+# urllib.request.urlopen(req, timeout=10)
+# 超过 10 秒抛 urllib.error.URLError
+```
+
+`timeout` 传给 `urlopen`——超时抛 `URLError`，调用者 catch。
+
+### Q9: 能用 async Python 调 mini-dsh 吗？
+
+mini-dsh 的 Python SDK 是同步的（用 `urllib`）。要用 async，换 `httpx` 或 `aiohttp`：
+
+```python
+import httpx
+
+async def chat_async(message: str) -> str:
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(f"{base_url}/chat", json={"message": message})
+        return resp.json()["reply"]
+```
+
+核心 API 不变——只是 HTTP 客户端从 `urllib` 换成 `httpx`。
+
+### Q10: Python SDK 怎么处理大响应？
+
+`urllib.request.urlopen().read()` 一次性读完——大响应占内存。要流式处理用 `httpx` 的 `aiter_bytes()`。mini-dsh 的响应通常不大（几 KB），够用。
+
+### Q11: 能用 Go/Rust/Java 调 mini-dsh 吗？
+
+能——HTTP API 是语言无关的。任何能发 HTTP 请求的语言都能调。写一个 SDK 就是封装 fetch + JSON 序列化。这就是 HTTP API 的优势——语言无关。
+
+### Q12: HTTP server 插件能加自定义路由吗？
+
+mini-dsh 的路由是硬编码的。要加自定义路由，用 `extraPlugins` 传一个插件，在 install 时直接用 `http.createServer` 起另一个 server——或者扩展 http-server 插件支持路由表。教学项目简化了。
+
+### Q13: Python SDK 的 timeout 怎么传？
+
+```python
+client = MiniDshClient("http://localhost:3000", timeout=10)
+# 传给 urllib.request.urlopen(req, timeout=10)
+# 超时抛 urllib.error.URLError
+```
+
+---
+
+## 7.5 HTTP API 设计哲学
+
+### 为什么选 HTTP + JSON？
+
+```
+方案对比：
+  HTTP + JSON  → 语言无关、调试简单、生态成熟 ✅
+  gRPC         → 性能好、类型安全，但需要 protobuf 工具链
+  WebSocket    → 双向通信，但 mini-dsh 是请求-响应模式
+  GraphQL      → 灵活查询，但过度设计
+```
+
+mini-dsh 的 HTTP API 是"请求-响应"模式——发一条消息，等一个回复。不需要流式、不需要双向、不需要订阅。HTTP + JSON 最简单、最通用。
+
+### RESTful 还是 RPC？
+
+mini-dsh 的 API 既不是 RESTful 也不是纯 RPC：
+
+```
+POST /session          → 创建 session（RESTful 风格）
+POST /session/:id/turn → 发消息（RPC 风格——动作而非资源）
+GET  /session/:id      → 获取 session（RESTful 风格）
+GET  /tools            → 列出工具（RESTful 风格）
+```
+
+混合风格——资源用 RESTful（GET/POST 对资源），动作用 RPC（POST /turn）。这是实际项目中最实用的风格——不追求"纯 RESTful"，而是用最直观的 URL。
+
+### 为什么不用 OpenAPI/Swagger？
+
+教学项目简化了。真实 dsh 有 OpenAPI spec——自动生成文档、客户端 SDK、类型定义。mini-dsh 的 API 只有 4 个端点，手写 Python SDK 比维护 OpenAPI spec 更简单。
+
+### Python SDK 的设计取舍
+
+```python
+# 同步 API（mini-dsh 的选择）
+reply = client.turn("hello")  # 阻塞直到完成
+
+# 异步 API（真实 dsh 可能的选择）
+reply = await client.turn("hello")  # 不阻塞，协程
+```
+
+mini-dsh 选同步——简单直观，Python 初学者友好。异步需要 `asyncio`，增加复杂度。对于教学项目，同步够用。真实 dsh 的 Python SDK 可能提供同步和异步两套 API。
+
+### 错误处理的哲学
+
+```python
+try:
+    reply = client.turn("hello")
+except MiniDshError as e:
+    # 所有 mini-dsh 错误的基类
+    print(f"API 错误: {e}")
+except urllib.error.URLError as e:
+    # 网络错误
+    print(f"网络错误: {e}")
+```
+
+Python SDK 的错误分两层：`MiniDshError`（API 逻辑错误，如 session 不存在）和 `URLError`（网络错误，如连接拒绝）。这让调用方可以区分"服务端拒绝了"和"连不上服务端"。
+
+### Python SDK 的扩展性
+
+当前 SDK 只有 4 个方法（create_session、turn、get_session、list_tools）。扩展只需加方法：
+
+```python
+class MiniDshClient:
+    def delete_session(self, session_id: str) -> None:
+        url = f"{self.base_url}/session/{session_id}"
+        req = urllib.request.Request(url, method='DELETE')
+        urllib.request.urlopen(req)
+```
+
+HTTP API 加端点，Python SDK 加方法——一一对应。这就是 HTTP API 的好处：**语言无关的接口**，每种语言写一个薄 SDK 就行。
+
+### 从 urllib 到 httpx
+
+```python
+# urllib（标准库，同步）
+import urllib.request
+resp = urllib.request.urlopen(req)
+
+# httpx（第三方，同步+异步）
+import httpx
+resp = httpx.post(url, json=data)  # 同步
+resp = await httpx.AsyncClient().post(url, json=data)  # 异步
+```
+
+mini-dsh 用 urllib——零依赖、标准库。真实项目用 httpx——更简洁的 API、连接池、异步支持。切换很简单：把 `urllib.request.urlopen` 换成 `httpx.post`，其余逻辑不变。
+
+---
+
 ## 8. 下一章预告
 
 **第 12 章：mini MCP server**——把 mini-dsh 的工具暴露为 MCP（Model Context Protocol）协议。MCP 是 Anthropic 的开放协议，让任意 LLM 客户端能调 mini-dsh 的工具。实现 JSON-RPC over stdio 的 MCP server。
