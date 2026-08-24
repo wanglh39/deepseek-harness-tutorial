@@ -1,10 +1,31 @@
 # DeepSeek Harness 教学项目（mini-dsh）
 
 > 📖 **[在线教学书](https://wanglh39.github.io/deepseek-harness-tutorial/)** — 可浏览全部 14 章文档
+> 🗺️ **[全局架构总览](https://wanglh39.github.io/deepseek-harness-tutorial/#architecture)** — 13 章如何拼成完整系统
 
 通过**渐进式文档 + 可运行代码**，学习 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的设计理念。
 
 > 本项目不追求 1:1 复刻 dsh，而是提炼其核心设计思想，用最小的可运行代码让你"边造边学"。
+
+## 架构一览
+
+```
+扩展层  Ch11 Python SDK · Ch12 MCP Server · Ch13 Web UI
+  │
+  ▼ mount 到
+Layer 9  整合 (Ch10) · createMiniDsh + CLI + 内置工具
+Layer 8  配置组合 (Ch09) · Profile → Bundle → bootBundle 拓扑排序
+Layer 7  LLM 适配 (Ch08) · DeepSeek API + SSE + 重试
+Layer 6  工具管道 (Ch07) · JSON Schema 验证 + 权限 + executeCall
+Layer 5  Agent Loop (Ch06) · Turn/Step 对话流 + LLM Seam
+Layer 4  能力缝隙 (Ch05) · Seam<T> 定义/提供/消费 三角色
+Layer 3  真相源 (Ch04) · SessionLog append-only + deriveMessages
+Layer 2  事件总线 (Ch03) · SerialBus + WaterfallBus 洋葱模型
+Layer 1  插件框架 (Ch01-02) · Disposable + Context + Plugin + effect
+Layer 0  基础 (Ch01) · Disposable 接口 + onDispose 回滚契约
+```
+
+> 详细的数据流图、模块依赖图、洋葱模型图见 [全局架构总览](docs/architecture/README.md)
 
 ## dsh 的核心设计理念
 
